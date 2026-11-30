@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+server*.log
+config.json
+data/projects.json
+data/*.idx.sqlite*
+data/hooks/
