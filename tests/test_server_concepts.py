@@ -67,7 +67,9 @@ class ConceptApiTests(unittest.TestCase):
         self.assertGreater(response["boot_time"], 0)
         self.assertGreater(response["server_mtime"], 0)
         self.assertTrue(response["python"])
-        self.assertEqual(len(response["capabilities"]), 28)
+        self.assertEqual(len(response["capabilities"]), 30)
+        self.assertIn("chat-memory", response["capabilities"])
+        self.assertIn("chat-memory-clear", response["capabilities"])
         for action in response["capabilities"]:
             self.assertIsNotNone(
                 server.API_ACTION_RE.fullmatch(f"/api/projects/demo/{action}")
@@ -674,6 +676,26 @@ class ConceptApiTests(unittest.TestCase):
         self.assertEqual(response["history"], result)
         build.assert_called_once_with(
             self.project, "src/main.py", max_commits=10, explain=True, force=True,
+        )
+
+    def test_git_commit_and_file_diff_endpoints_forward_parameters(self):
+        commit = {"sha": "abc123", "files": []}
+        diff = {"file": "src/main.py", "rows": []}
+        with patch("server.topics.git_commit", return_value=commit) as build_commit, \
+             patch("server.topics.git_file_diff", return_value=diff) as build_diff:
+            status, response = self._request("GET", "/api/projects/demo/git-commit?sha=abc123")
+            self.assertEqual(status, 200)
+            self.assertEqual(response["commit"], commit)
+            build_commit.assert_called_once_with(self.project, "abc123")
+            status, response = self._request(
+                "GET", "/api/projects/demo/git-file-diff?" + urllib.parse.urlencode({
+                    "sha": "abc123", "file": "src/main.py", "old_path": "src/app.py",
+                })
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(response["diff"], diff)
+        build_diff.assert_called_once_with(
+            self.project, "abc123", "src/main.py", old_path="src/app.py",
         )
 
 

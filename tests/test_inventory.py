@@ -66,7 +66,9 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(api["files"], 1)
         self.assertEqual(api["symbols"], 2)
         self.assertEqual(api["role"], "接口")
+        self.assertEqual(api["file_types"], [{"ext": ".py", "files": 1}])
         self.assertFalse(any("node_modules" in item["path"] for item in result["items"]))
+        self.assertFalse(any(item["path"].endswith(".py") for item in result["items"]))
 
     def test_test_map_propagates_each_test_through_two_hops(self):
         with tempfile.TemporaryDirectory() as tmp:

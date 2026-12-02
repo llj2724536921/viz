@@ -65,7 +65,8 @@ def _read_jsonl(path, limit=None):
     path = Path(path)
     try:
         if path.stat().st_size > _MAX_FILE_BYTES:
-            raise RuntimeError(f"会话文件超过 {_MAX_FILE_BYTES} 字节上限：{path}")
+            # 超大会话文件跳过，不能让一条 AI 会话阻断整个账本扫描。
+            return
         with path.open("r", encoding="utf-8", errors="replace") as stream:
             for index, line in enumerate(stream):
                 if limit is not None and index >= limit:

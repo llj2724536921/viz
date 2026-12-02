@@ -3,8 +3,10 @@
 import hashlib
 import json
 import re
+import sqlite3
 import subprocess
 import time
+from collections import Counter
 from pathlib import Path
 
 import semdiff
@@ -283,6 +285,70 @@ def _paths_between(root, base, target):
     return list(filter(None, output.split("\0")))
 
 
+def _enrich_units(project, rows):
+    """给变更单元补调用者/路由数量与风险因子，并绑定 codegraph 节点。"""
+    if not rows:
+        return
+    route_counts = Counter()
+    try:
+        con = store.open_sidecar(project["id"], read_only=True)
+        try:
+            for row in con.execute(
+                "SELECT handler_node_id FROM routes WHERE handler_node_id IS NOT NULL"
+            ):
+                route_counts[row["handler_node_id"]] += 1
+        finally:
+            con.close()
+    except Exception:
+        pass
+    try:
+        con = sqlite3.connect(f"file:{project['db']}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(nodes)")}
+            name_col = "qualified_name" if "qualified_name" in columns else "name"
+            for row in rows:
+                node = con.execute(
+                    f"SELECT id FROM nodes WHERE file_path=? AND kind=? AND "
+                    f"COALESCE({name_col},name)=? LIMIT 1",
+                    (row["file_path"], row["kind"], row["qualified"]),
+                ).fetchone()
+                if not node:
+                    node = con.execute(
+                        "SELECT id FROM nodes WHERE file_path=? AND name=? LIMIT 1",
+                        (row["file_path"], row["name"]),
+                    ).fetchone()
+                if not node:
+                    continue
+                node_id = node["id"]
+                row["node_id"] = node_id
+                row["callers"] = int(con.execute(
+                    "SELECT COUNT(*) FROM edges WHERE target=? AND kind='calls'",
+                    (node_id,),
+                ).fetchone()[0] or 0)
+                row["routes"] = route_counts.get(node_id, 0)
+                reasons = list(row.get("risk_reasons") or [])
+                if row.get("behavior_changed"):
+                    reasons.append("behavior")
+                if row["callers"] >= 20:
+                    reasons.append("high_fanout")
+                if row["routes"]:
+                    reasons.append("route_entry")
+                if row.get("precision") == "low":
+                    reasons.append("low_precision")
+                row["risk_reasons"] = list(dict.fromkeys(reasons))
+                score = int(row.get("risk") or 0)
+                if row["callers"] >= 20:
+                    score += 1
+                if row["routes"]:
+                    score += 1
+                row["risk"] = min(3, score)
+        finally:
+            con.close()
+    except Exception:
+        pass
+
+
 def ingest(pid, project, scope="working", ref=None):
     if scope not in {"working", "commit", "range"}:
         raise ValueError("scope 必须是 working、commit 或 range")
@@ -324,6 +390,18 @@ def ingest(pid, project, scope="working", ref=None):
         if rows:
             files.append(relative)
             all_rows.extend(rows)
+    _enrich_units(project, all_rows)
+    # 同一符号可能因多个 hunk 生成相同 base id；补后缀保证单元唯一。
+    seen_ids = {}
+    for row in all_rows:
+        base_id = row["id"]
+        if base_id in seen_ids:
+            seen_ids[base_id] += 1
+            row["id"] = hashlib.sha1(
+                f"{base_id}|dup{seen_ids[base_id]}".encode("utf-8")
+            ).hexdigest()
+        else:
+            seen_ids[base_id] = 0
     now = int(time.time())
     ensure_tables(pid)
     con = store.open_sidecar(pid)

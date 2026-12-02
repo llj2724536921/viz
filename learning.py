@@ -79,24 +79,26 @@ def _depths(units, edges):
         if source in ids and target in ids:
             requirements[target].add(source)
     depths, pending = {}, set(ids)
+    cycles = set()
     while pending:
         ready = sorted(node_id for node_id in pending if requirements[node_id] <= depths.keys())
         if not ready:
             next_depth = max(depths.values(), default=-1) + 1
+            cycles.update(pending)
             for node_id in sorted(pending):
                 depths[node_id] = next_depth
             break
         for node_id in ready:
             depths[node_id] = max((depths[item] for item in requirements[node_id]), default=-1) + 1
             pending.remove(node_id)
-    return depths
+    return depths, cycles
 
 
 def learning_path_units(pid: str, limit=300):
     units, edges = _load_unit_graph(pid)
     if not units:
         return _learning_path_concepts(pid, None, limit)
-    depths = _depths(units, edges)
+    depths, cycles = _depths(units, edges)
     progress = _progress_maps(pid)
     prerequisites = {}
     for edge in edges:
@@ -111,6 +113,7 @@ def learning_path_units(pid: str, limit=300):
         item = {
             "id": unit_id, "title": unit.get("title") or unit_id,
             "kind": unit.get("kind") or "", "module": unit.get("module") or "",
+            "file_path": unit.get("file_path") or "",
             "level": unit.get("level") or "", "role": unit.get("role") or "",
             "status": status, "step": depths.get(unit_id, 0),
             "requires_count": len(prerequisites.get(unit_id, ())),
@@ -121,8 +124,11 @@ def learning_path_units(pid: str, limit=300):
     output = []
     for depth, items in sorted(stages.items()):
         selected = items[:limit]
+        has_cycle = any(item["id"] in cycles for item in selected)
         output.append({"stage": len(output) + 1, "depth": depth,
-                       "items": selected, "count": len(selected)})
+                       "items": selected, "count": len(selected),
+                       "cycle": has_cycle,
+                       "title": "待理清（存在循环先修）" if has_cycle else f"阶段 {len(output) + 1}"})
     flat = [item for stage in output for item in stage["items"]]
     next_item = next((item for item in flat if item["status"] == "todo"),
                      next((item for item in flat if item["status"] == "learned"), None))
@@ -139,7 +145,7 @@ def learning_path_units(pid: str, limit=300):
 
 def _learning_path_concepts(pid, category=None, limit=300):
     items = _load_concepts(pid, category)
-    depths = _depths(
+    depths, cycles = _depths(
         items,
         [{"src": concepts.normalize_name(name), "dst": item["id"]}
          for item in items for name in item.get("prerequisites", [])],
@@ -164,8 +170,11 @@ def _learning_path_concepts(pid, category=None, limit=300):
     output = []
     for depth, rows in sorted(stages.items()):
         selected = rows[:limit]
+        has_cycle = any(item["id"] in cycles for item in selected)
         output.append({"stage": len(output) + 1, "depth": depth,
-                       "items": selected, "count": len(selected)})
+                       "items": selected, "count": len(selected),
+                       "cycle": has_cycle,
+                       "title": "待理清（存在循环先修）" if has_cycle else f"阶段 {len(output) + 1}"})
     flat = [item for stage in output for item in stage["items"]]
     next_item = next((item for item in flat if item["status"] == "todo"),
                      next((item for item in flat if item["status"] == "learned"), None))

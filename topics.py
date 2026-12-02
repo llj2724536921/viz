@@ -1,9 +1,12 @@
 """Project-wide architecture and API reference views."""
+import ast
+import difflib
 import json
 import re
 import sqlite3
 import subprocess
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 import flow
@@ -31,20 +34,74 @@ _ENV_READS = (
     (re.compile(r"""\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)"""), "process.env"),
     (re.compile(r"""\$\{\s*([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\s*\}"""), "environment placeholder"),
 )
-_MIDDLEWARE_CLASS = re.compile(
+_SPRING_MIDDLEWARE_CLASS = re.compile(
     r"\bclass\s+([A-Za-z_$][\w$]*)[^{\n]*(?:implements|extends)[^{\n]*"
     r"(?:HandlerInterceptor|OncePerRequestFilter|\bFilter\b|WebMvcConfigurer|"
     r"HandlerMethodArgumentResolver)",
     re.I,
 )
-_MIDDLEWARE_PATTERNS = (
-    (re.compile(r"\b(?:addInterceptor|addInterceptors)\s*\([^)]*?\b([A-Z]\w*)\s*\("), "spring-interceptor"),
-    (re.compile(r"\b(?:addFilter|addFilterBefore|addFilterAfter)\s*\([^)]*?\b([A-Z]\w*)\s*\("), "spring-filter"),
-    (re.compile(r"\b(?:add_middleware|add_middleware_class)\s*\(\s*([A-Za-z_]\w*)"), "python-middleware"),
-    (re.compile(r"\b(?:before_request|after_request|middleware)\b(?:\s*\()?", re.I), "python-hook"),
-    (re.compile(r"\b(?:app|server|router)\.use\s*\(\s*(?:new\s+)?([A-Za-z_$][\w$]*)"), "express-middleware"),
-    (re.compile(r"\b(?:app|server|router)\.use\s*\(\s*['\"][^'\"]+['\"]\s*,\s*(?:new\s+)?([A-Za-z_$][\w$]*)"), "express-middleware"),
+_PY_MIDDLEWARE_CLASS = re.compile(
+    r"\bclass\s+([A-Za-z_]\w*Middleware\w*)\s*(?:\([^)]*\))?\s*:", re.I,
 )
+_MIDDLEWARE_REGISTRATIONS = (
+    (re.compile(r"@\s*[A-Za-z_]\w*\.middleware\(\s*['\"](request|response|http)['\"]"),
+     "decorator-middleware"),
+    (re.compile(r"@\s*[A-Za-z_]\w*\.(before_request|after_request|teardown_request|"
+                r"before_app_request|after_app_request)\b"), "flask-hook"),
+    (re.compile(r"\.register_middleware\(\s*([^,\)]+)"), "sanic-register"),
+    (re.compile(r"\b([A-Z]\w*Middleware)\s*\(\s*(?:app|application|server)\b"),
+     "middleware-constructor"),
+    (re.compile(r"\badd_middleware(?:_class)?\s*\(\s*([A-Za-z_]\w*)"), "fastapi-middleware"),
+    (re.compile(r"\b(?:app|server|router)\.use\s*\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?"
+                r"(?:new\s+)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)"), "express-middleware"),
+    (re.compile(r"\b(?:addInterceptor|addInterceptors)\s*\([^;\n]*?\b([A-Z]\w*)\s*\("),
+     "spring-interceptor"),
+    (re.compile(r"\b(?:addFilter|addFilterBefore|addFilterAfter)\s*\([^;\n]*?\b([A-Z]\w*)\s*\("),
+     "spring-filter"),
+)
+_SPRING_ASPECT = re.compile(r"@\s*Aspect\b")
+_SPRING_ADVICE_CLASS = re.compile(r"@\s*(?:ControllerAdvice|RestControllerAdvice)\b")
+_SPRING_ADVICE_METHOD = re.compile(
+    r"@\s*(Around|Before|After|AfterReturning|AfterThrowing)\b"
+)
+_DEF_PATTERN = re.compile(r"\b(?:async\s+)?def\s+([A-Za-z_]\w*)")
+_JAVA_METHOD_PATTERN = re.compile(
+    r"\b(?:public|private|protected)?\s*(?:[\w<>\[\],.?]+\s+)+([A-Za-z_]\w*)\s*\("
+)
+_CLASS_DECL = re.compile(r"\bclass\s+([A-Za-z_]\w*)")
+_MIDDLEWARE_CATEGORY_RULES = (
+    ("CORS", re.compile(r"\bcors\b|跨域", re.I)),
+    ("异常处理", re.compile(
+        r"exception|error|advice|errorhandler|catch|异常|错误", re.I)),
+    ("鉴权", re.compile(
+        r"auth|permission|security|token|jwt|login|user|guard|csrf|"
+        r"鉴权|权限|认证|登录", re.I)),
+    ("日志/追踪", re.compile(
+        r"log|trace|audit|morgan|request.?id|日志|追踪|审计", re.I)),
+    ("参数校验", re.compile(
+        r"validate|validation|schema|parse|parser|body|json|param|"
+        r"校验|解析", re.I)),
+    ("限流", re.compile(r"rate|limit|throttle|限流|限速", re.I)),
+    ("计时/指标", re.compile(
+        r"timer|timing|metric|latency|performance|prometheus|"
+        r"计时|耗时|指标", re.I)),
+    ("压缩", re.compile(r"compress|gzip|brotli|压缩", re.I)),
+    ("会话", re.compile(r"session|cookie|会话", re.I)),
+    ("事务", re.compile(r"transaction|事务", re.I)),
+)
+_MIDDLEWARE_CATEGORY_DESC = {
+    "鉴权": "在请求进入 handler 前校验身份、权限或 Token；失败通常直接返回 401/403。",
+    "日志/追踪": "记录请求方法、路径、耗时、响应码或链路 ID，用于追踪与排障。",
+    "参数校验": "在 handler 前统一解析、校验请求参数或请求体。",
+    "计时/指标": "统计请求耗时并上报指标，用于性能观测与告警。",
+    "异常处理": "捕获 handler 抛出的异常，并统一转换为错误响应。",
+    "CORS": "统一设置跨域响应头，并处理浏览器的预检请求。",
+    "压缩": "对响应体进行 gzip/brotli 压缩，降低传输体积。",
+    "限流": "按 IP、用户或接口限制请求频率，防止过载。",
+    "会话": "读取或写入会话与 Cookie，维护请求上下文。",
+    "事务": "为请求包裹数据库事务，统一提交或回滚。",
+    "其他": "在请求进入 handler 前或返回后统一执行的横切逻辑。",
+}
 
 
 def _path_group(path):
@@ -88,6 +145,289 @@ def _architecture_layer(file_path):
     if len(parts) < 2:
         return "(root)"
     return "/".join(parts[:-1])
+
+
+# 架构组件按「有意义的模块边界」聚合，而不是每个最深目录一个盒子。
+_MODULE_ROOTS = {
+    "app", "src", "backend", "frontend", "web", "client",
+    "packages", "services", "libs", "server", "api",
+}
+
+
+def _component_key(file_path):
+    normalized = str(file_path or "").replace("\\", "/").strip("/")
+    parts = [part for part in normalized.split("/") if part]
+    dirs = parts[:-1] if len(parts) > 1 else []
+    if not dirs:
+        return "(root)"
+    root = dirs[0]
+    # frontend/src/pages/... -> frontend/src/pages；app/modules/agent/... -> app/modules/agent
+    if len(dirs) >= 3 and (
+        (root in {"frontend", "web", "client"} and dirs[1] in {"src", "app", "pages", "components"})
+        or (root in {"app", "backend", "server", "services"} and dirs[1] in {"modules", "services"})
+    ):
+        return "/".join(dirs[:3])
+    if root in _MODULE_ROOTS and len(dirs) >= 2:
+        return "/".join(dirs[:2])
+    return dirs[0]
+
+
+def _layer_component(layer_name):
+    if not layer_name or layer_name == "(root)":
+        return "(root)"
+    return _component_key(str(layer_name) + "/_")
+
+
+def _component_container(role):
+    text = str(role or "")
+    if any(key in text for key in ("接口", "API", "路由", "入口", "控制器")):
+        return "entry"
+    if any(key in text for key in ("数据访问", "仓储", "DAO", "模型", "实体", "迁移", "数据库", "存储")):
+        return "data"
+    if any(key in text for key in ("基础设施", "工具", "配置", "测试", "脚本")):
+        return "support"
+    return "application"
+
+
+def _component_kind(name, role):
+    text = f"{name or ''} {role or ''}".lower()
+    role_text = str(role or "")
+    if "controller" in text or "/api" in text or "接口" in role_text:
+        return "API"
+    if "service" in text or "domain" in text or "业务" in role_text:
+        return "DOMAIN"
+    if "dao" in text or "repository" in text or "数据访问" in role_text:
+        return "DAO"
+    if "model" in text or "schema" in text or "entity" in text or "模型" in role_text:
+        return "ENTITY"
+    if "test" in text or "测试" in role_text:
+        return "TEST"
+    if "doc" in text:
+        return "DOC"
+    if "config" in text or "setting" in text or "配置" in role_text:
+        return "CONFIG"
+    if "core" in text or "util" in text or "infra" in text or "基础设施" in role_text:
+        return "INFRA"
+    if "script" in text or "脚本" in role_text:
+        return "SCRIPT"
+    return "MODULE"
+
+
+def _module_tokens(value):
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(value or ""))
+    return [
+        token.lower() for token in
+        re.split(r"[^0-9A-Za-z一-鿿]+", text) if token
+    ]
+
+
+def _token_hit(tokens, term):
+    term = str(term or "").lower()
+    if not term:
+        return False
+    return any(token == term or token.startswith(term) for token in tokens)
+
+
+# 架构图按「技术能力 / 业务边界」聚合，而不是把目录层级直接当组件。
+_SEMANTIC_MODULES = (
+    {"key": "embedding", "name": "Embedding 向量化", "role": "文本向量化 / 语义表示",
+     "kind": "DOMAIN", "container": "application", "tech": True,
+     "terms": ("embedding", "embed", "vectorize", "vectorization", "bge",
+               "sentence", "transformer", "encoder", "嵌入", "向量化")},
+    {"key": "vector", "name": "向量存储", "role": "向量库 / 相似度检索",
+     "kind": "DAO", "container": "data", "tech": True,
+     "terms": ("faiss", "chroma", "milvus", "qdrant", "weaviate", "pinecone",
+               "pgvector", "annoy", "vectorstore", "vector", "向量库", "向量检索")},
+    {"key": "rag", "name": "RAG 检索", "role": "检索增强 / 召回 / 重排",
+     "kind": "DOMAIN", "container": "application", "tech": True,
+     "terms": ("rag", "retriev", "rerank", "recall", "semantic", "检索", "召回", "重排")},
+    {"key": "knowledge", "name": "知识库", "role": "文档入库 / 切分 / 知识管理",
+     "kind": "DOMAIN", "container": "application", "tech": True,
+     "terms": ("knowledge", "document", "ingest", "chunk", "splitter", "loader",
+               "parser", "知识库", "文档")},
+    {"key": "llm", "name": "LLM 接入", "role": "大模型调用 / 生成",
+     "kind": "INFRA", "container": "support", "tech": True,
+     "terms": ("llm", "openai", "deepseek", "anthropic", "ollama", "gpt",
+               "completion", "model_client", "大模型")},
+    {"key": "agent", "name": "Agent 编排", "role": "Agent / 工具调用 / 工作流",
+     "kind": "DOMAIN", "container": "application", "tech": True,
+     "terms": ("agent", "langchain", "langgraph", "langflow", "planner",
+               "executor", "workflow", "智能体", "编排")},
+    {"key": "prompt", "name": "Prompt 管理", "role": "提示词模板 / 上下文组织",
+     "kind": "CONFIG", "container": "support", "tech": True,
+     "terms": ("prompt", "提示词")},
+    {"key": "analysis", "name": "分析统计", "role": "数据分析 / 指标 / 报告",
+     "kind": "DOMAIN", "container": "application", "tech": True,
+     "terms": ("analysis", "analytics", "statistics", "metric", "report",
+               "分析", "统计")},
+    {"key": "auth", "name": "认证权限", "role": "登录 / Token / 权限",
+     "kind": "INFRA", "container": "support", "tech": True,
+     "terms": ("auth", "login", "permission", "security", "jwt", "oauth",
+               "认证", "鉴权", "权限")},
+    {"key": "api", "name": "API 接口层", "role": "接口 / 路由 / 控制器",
+     "kind": "API", "container": "entry", "tech": False,
+     "terms": ("api", "routes", "route", "controllers", "controller",
+               "endpoint", "view", "handler", "接口", "路由")},
+    {"key": "dao", "name": "数据访问", "role": "Repository / DAO / 持久化",
+     "kind": "DAO", "container": "data", "tech": False,
+     "terms": ("dao", "repository", "repo", "mapper", "dal", "persistence",
+               "database", "db", "数据访问")},
+    {"key": "model", "name": "数据模型", "role": "实体 / Schema / 数据表",
+     "kind": "ENTITY", "container": "data", "tech": False,
+     "terms": ("models", "model", "entities", "entity", "schemas", "schema",
+               "dto", "数据结构")},
+    {"key": "migration", "name": "数据库迁移", "role": "结构演进 / 迁移脚本",
+     "kind": "DAO", "container": "data", "tech": False,
+     "terms": ("migrations", "migration", "alembic", "flyway", "liquibase", "迁移")},
+    {"key": "service", "name": "业务服务", "role": "Service / UseCase / 领域逻辑",
+     "kind": "DOMAIN", "container": "application", "tech": False,
+     "terms": ("service", "services", "usecase", "usecases", "domain", "业务")},
+    {"key": "infra", "name": "基础设施", "role": "工具 / 配置 / 核心抽象",
+     "kind": "INFRA", "container": "support", "tech": False,
+     "terms": ("core", "utils", "util", "common", "infra", "infrastructure",
+               "config", "settings", "bootstrap", "基础", "配置")},
+    {"key": "test", "name": "测试", "role": "测试代码 / 夹具",
+     "kind": "TEST", "container": "support", "tech": False,
+     "terms": ("test", "tests", "spec", "fixture", "mock", "测试")},
+    {"key": "docs", "name": "文档", "role": "说明 / 设计文档",
+     "kind": "DOC", "container": "support", "tech": False,
+     "terms": ("doc", "docs", "documentation", "readme", "文档")},
+    {"key": "scripts", "name": "脚本", "role": "运维 / 批处理脚本",
+     "kind": "SCRIPT", "container": "support", "tech": False,
+     "terms": ("script", "scripts", "tool", "tools", "bin", "脚本")},
+)
+
+
+def _semantic_rule_result(rule):
+    tier = "shared" if rule["key"] in {"test", "docs", "scripts", "infra"} else "backend"
+    return {
+        "name": rule["name"], "role": rule["role"], "kind": rule["kind"],
+        "container": rule["container"], "semantic_key": rule["key"],
+        "tier": tier,
+    }
+
+
+def _frontend_component(dir_tokens, file_tokens):
+    tokens = set(dir_tokens) | set(file_tokens)
+    if tokens & {"page", "pages", "view", "views"}:
+        return {"name": "前端页面", "role": "页面 / 路由视图", "kind": "MODULE",
+                "container": "entry", "semantic_key": "frontend-pages", "tier": "frontend"}
+    if tokens & {"component", "components", "ui", "widget", "widgets"}:
+        return {"name": "前端组件", "role": "UI 组件 / 交互", "kind": "MODULE",
+                "container": "application", "semantic_key": "frontend-components",
+                "tier": "frontend"}
+    if tokens & {"router", "routing", "routes"}:
+        return {"name": "前端路由", "role": "路由与导航", "kind": "MODULE",
+                "container": "application", "semantic_key": "frontend-router",
+                "tier": "frontend"}
+    if tokens & {"store", "stores", "state", "redux", "pinia", "zustand"}:
+        return {"name": "前端状态", "role": "状态管理 / 数据流", "kind": "MODULE",
+                "container": "application", "semantic_key": "frontend-state",
+                "tier": "frontend"}
+    if tokens & {"api", "http", "request", "fetch", "services"}:
+        return {"name": "前端 API", "role": "接口客户端 / 请求封装", "kind": "API",
+                "container": "application", "semantic_key": "frontend-api",
+                "tier": "frontend"}
+    if tokens & {"style", "styles", "css", "assets", "static", "public"}:
+        return {"name": "前端资源", "role": "样式 / 静态资源", "kind": "MODULE",
+                "container": "support", "semantic_key": "frontend-assets",
+                "tier": "frontend"}
+    if tokens & {"type", "types", "typings"}:
+        return {"name": "前端类型", "role": "类型定义 / 数据契约", "kind": "MODULE",
+                "container": "application", "semantic_key": "frontend-types",
+                "tier": "frontend"}
+    return {"name": "前端应用", "role": "前端代码", "kind": "MODULE",
+            "container": "application", "semantic_key": "frontend-app",
+            "tier": "frontend"}
+
+
+def _fallback_component(layer_name):
+    layer = str(layer_name or "").replace("\\", "/").strip("/")
+    key = _component_key(layer + "/_")
+    parts = [part for part in key.split("/") if part]
+    if not parts or key == "(root)":
+        return {"name": "根目录", "role": "项目入口 / 根目录", "kind": "MODULE",
+                "container": "application", "semantic_key": "root", "tier": "shared"}
+    root = parts[0]
+    if len(parts) >= 3 and root in {"app", "backend", "server", "services"} \
+            and parts[1] in {"modules", "services"}:
+        name = parts[2]
+        return {"name": name, "role": "业务模块", "kind": "DOMAIN",
+                "container": "application", "semantic_key": f"domain:{name}",
+                "tier": "backend"}
+    fallback = {
+        "app": ("应用根目录", "应用入口 / 根目录", "application"),
+        "src": ("源码根目录", "源码 / 应用代码", "application"),
+        "backend": ("后端根目录", "后端服务入口", "entry"),
+        "server": ("服务根目录", "服务入口", "entry"),
+        "lib": ("共享库", "公共代码 / 基础能力", "support"),
+        "libs": ("共享库", "公共代码 / 基础能力", "support"),
+        "packages": ("共享库", "公共代码 / 基础能力", "support"),
+        "modules": ("业务模块", "按业务拆分的模块集合", "application"),
+    }
+    if root in fallback:
+        name, role, container = fallback[root]
+        return {"name": name, "role": role, "kind": "MODULE",
+                "container": container, "semantic_key": f"path:{key}",
+                "tier": "shared" if container == "support" else "backend"}
+    name = parts[-1]
+    role, _ = inventory.module_role(layer)
+    return {"name": name, "role": role or "业务模块",
+            "kind": _component_kind(name, role),
+            "container": _component_container(role),
+            "semantic_key": f"path:{key}", "tier": "backend"}
+
+
+def _semantic_component(file_path, names, layer_name):
+    normalized = str(file_path or "").replace("\\", "/").strip("/")
+    parts = [part for part in normalized.split("/") if part]
+    dir_parts = parts[:-1]
+    stem = parts[-1].rsplit(".", 1)[0] if parts else ""
+    dir_tokens = set(_module_tokens(" ".join(dir_parts)))
+    file_tokens = set(_module_tokens(stem))
+    symbol_tokens = set()
+    for name in names:
+        symbol_tokens.update(_module_tokens(name))
+    # 测试 / 文档优先，避免被业务或技术关键词吸走。
+    if dir_tokens & {"test", "tests", "spec", "specs", "__tests__"} \
+            or stem.lower().startswith(("test_", "spec_")) \
+            or stem.lower().endswith(("_test", "_spec")):
+        return _semantic_rule_result(next(
+            rule for rule in _SEMANTIC_MODULES if rule["key"] == "test"
+        ))
+    if dir_tokens & {"doc", "docs", "documentation"}:
+        return _semantic_rule_result(next(
+            rule for rule in _SEMANTIC_MODULES if rule["key"] == "docs"
+        ))
+    # 前端按页面 / 组件 / 路由 / 状态拆分，不进入后端技术模块。
+    extension = parts[-1].rsplit(".", 1)[-1].lower() if parts and "." in parts[-1] else ""
+    frontend_exts = {"tsx", "jsx", "vue", "svelte", "css", "scss", "less", "html"}
+    frontend_dirs = {
+        "page", "pages", "view", "views", "component", "components", "ui",
+        "store", "stores", "router", "routes", "type", "types", "typings",
+        "style", "styles", "assets", "static", "public", "features",
+    }
+    if dir_parts and (
+        dir_parts[0].lower() in {"frontend", "web", "client"}
+        or (extension in frontend_exts and dir_tokens & frontend_dirs)
+    ):
+        return _frontend_component(dir_tokens, file_tokens)
+    # 技术能力词命中文件或目录时优先于普通分层。
+    best_rule, best_score = None, 0.0
+    for rule in _SEMANTIC_MODULES:
+        score = 0.0
+        for term in rule.get("terms", ()):
+            if _token_hit(dir_tokens, term):
+                score += 6
+            if _token_hit(file_tokens, term):
+                score += 6 if rule.get("tech") else 2.5
+            if _token_hit(symbol_tokens, term):
+                score += 1.5
+        if score > best_score:
+            best_rule, best_score = rule, score
+    if best_rule and best_score >= 5:
+        return _semantic_rule_result(best_rule)
+    return _fallback_component(layer_name)
 
 
 def _mermaid_id(value):
@@ -270,66 +610,316 @@ def _is_commented(line, suffix):
     return False
 
 
-def middlewares(project, max_files=800):
+def _next_symbol_name(lines, index, pattern):
+    for following in lines[index + 1:index + 8]:
+        match = pattern.search(following)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _middleware_category(name, snippet, kind=""):
+    text = f"{name or ''} {snippet or ''} {kind or ''}"
+    for label, pattern in _MIDDLEWARE_CATEGORY_RULES:
+        if pattern.search(text):
+            return label
+    return "其他"
+
+
+def _middleware_phase(kind, snippet, scope=""):
+    text = str(snippet or "").lower()
+    if "before_request" in text or "before_app_request" in text:
+        return "请求前"
+    if "after_request" in text or "after_app_request" in text or "teardown" in text:
+        return "响应后"
+    if scope == "request":
+        return "请求前"
+    if scope == "response":
+        return "响应后"
+    if "around" in text or kind.startswith("spring-aspect"):
+        return "环绕"
+    return "双向"
+
+
+def _middleware_framework(kind, file_path, snippet, name=""):
+    text = f"{kind or ''} {name or ''} {snippet or ''}"
+    if "flask" in text:
+        return "Flask"
+    if "sanic" in text:
+        return "Sanic"
+    if "django" in text:
+        return "Django"
+    if "express" in text:
+        return "Express"
+    if "spring" in text:
+        return "Spring"
+    if "fastapi" in text or "starlette" in text:
+        return "FastAPI / Starlette"
+    suffix = Path(str(file_path or "")).suffix.lower()
+    if suffix == ".java":
+        return "Spring"
+    if suffix in {".js", ".ts", ".tsx"}:
+        return "Express"
+    if "OncePerRequestFilter" in text or "HandlerInterceptor" in text \
+            or " implements Filter" in text:
+        return "Spring"
+    if "MiddlewareMixin" in text:
+        return "Django"
+    if "BaseHTTPMiddleware" in text:
+        return "FastAPI / Starlette"
+    if suffix == ".py":
+        return "Python"
+    return "其他"
+
+
+def _django_middleware_entries(text):
+    match = re.search(r"\bMIDDLEWARE\s*=\s*\[(.*?)\]", text, re.S)
+    if not match:
+        return []
+    start_line = text.count("\n", 0, match.start(1)) + 1
+    entries = []
+    for offset, line in enumerate(match.group(1).splitlines()):
+        for quoted in re.findall(r"['\"]([^'\"]+)['\"]", line):
+            name = quoted.rsplit(".", 1)[-1].strip()
+            if name and "Middleware" in name:
+                entries.append({
+                    "name": name, "line": start_line + offset,
+                    "snippet": line.strip(),
+                    "invoked": not line.lstrip().startswith("#"),
+                })
+    return entries
+
+
+def _middleware_breakdown(groups, field):
+    counts = {}
+    for group in groups:
+        key = group.get(field) or "其他"
+        row = counts.setdefault(key, {
+            "name": key, "count": 0, "active": 0, "commented": 0,
+        })
+        row["count"] += 1
+        if group.get("active"):
+            row["active"] += 1
+        if group.get("commented"):
+            row["commented"] += 1
+    return sorted(counts.values(), key=lambda item: (-item["count"], item["name"]))
+
+
+def middlewares(project, max_files=4000):
     root = Path(project["root"])
     source_suffixes = {".java", ".js", ".ts", ".tsx", ".py"}
     grouped = {}
+    sanic_register_hits = []
+    middleware_tuple = []
 
-    def add(name, kind, file_path, line_no, snippet, invoked, role):
-        name = str(name or "").strip()
-        if not name:
-            return
+    def add(name, kind, file_path, line_no, snippet, invoked, role, scope=""):
+        name = str(name or "").strip() or kind
+        framework = _middleware_framework(kind, file_path, snippet, name)
+        category = _middleware_category(name, snippet, kind)
+        phase = _middleware_phase(kind, snippet, scope)
         group = grouped.setdefault(name, {
-            "name": name, "label": name, "kind": kind, "commented": True, "hits": [],
+            "name": name, "label": name, "kind": kind, "framework": framework,
+            "category": category, "phase": phase,
+            "description": _MIDDLEWARE_CATEGORY_DESC.get(category, _MIDDLEWARE_CATEGORY_DESC["其他"]),
+            "commented": True, "active": False, "partially_commented": False,
+            "registration_count": 0, "implementation_count": 0,
+            "hits": [],
         })
         if role == "registration":
             group["kind"] = kind
-        hit = {"file": file_path, "line": line_no, "snippet": snippet[:180],
-               "invoked": bool(invoked), "role": role}
+            group["framework"] = framework
+            group["category"] = category
+            group["phase"] = phase
+            group["description"] = _MIDDLEWARE_CATEGORY_DESC.get(
+                category, _MIDDLEWARE_CATEGORY_DESC["其他"]
+            )
+        hit = {"file": file_path, "line": line_no, "snippet": snippet[:200],
+               "invoked": bool(invoked), "role": role, "phase": phase}
         if hit not in group["hits"]:
             group["hits"].append(hit)
-        if invoked:
-            group["commented"] = False
 
     for path in inventory._walk_configs(root, max_files=max_files):
         suffix = path.suffix.lower()
         if suffix not in source_suffixes:
             continue
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        lines = text.splitlines()
         rel = str(path.relative_to(root)).replace("\\", "/")
         for index, line in enumerate(lines):
             invoked = not _is_commented(line, suffix)
-            class_match = _MIDDLEWARE_CLASS.search(line) if invoked else None
-            if class_match:
-                add(class_match.group(1), "implementation", rel, index + 1,
-                    line.strip(), True, "implementation")
-            for pattern, kind in _MIDDLEWARE_PATTERNS:
+            spring_class = _SPRING_MIDDLEWARE_CLASS.search(line)
+            if spring_class:
+                kind = ("spring-filter" if re.search(r"\bFilter\b", line, re.I)
+                        else "spring-interceptor" if "Interceptor" in line
+                        else "spring-component")
+                add(spring_class.group(1), kind, rel, index + 1,
+                    line.strip(), invoked, "implementation")
+            if suffix == ".py":
+                py_class = _PY_MIDDLEWARE_CLASS.search(line)
+                if py_class and py_class.group(1) not in {"BaseMiddleware", "Middleware"}:
+                    add(py_class.group(1), "python-middleware", rel, index + 1,
+                        line.strip(), invoked, "implementation")
+            if _SPRING_ASPECT.search(line):
+                name = _next_symbol_name(lines, index, _CLASS_DECL)
+                if name:
+                    add(name, "spring-aspect", rel, index + 1,
+                        line.strip(), invoked, "implementation")
+            if _SPRING_ADVICE_CLASS.search(line):
+                name = _next_symbol_name(lines, index, _CLASS_DECL)
+                if name:
+                    add(name, "spring-advice", rel, index + 1,
+                        line.strip(), invoked, "implementation")
+            advice = _SPRING_ADVICE_METHOD.search(line)
+            if advice:
+                name = _next_symbol_name(lines, index, _JAVA_METHOD_PATTERN)
+                if name:
+                    add(name, "spring-aspect", rel, index + 1,
+                        f"{line.strip()} {advice.group(1)}", invoked, "implementation")
+            for pattern, kind in _MIDDLEWARE_REGISTRATIONS:
                 match = pattern.search(line)
                 if not match:
                     continue
                 name = match.group(1) if match.lastindex else ""
-                if kind == "python-hook":
-                    name = ""
-                    for following in lines[index + 1:index + 5]:
-                        function = re.search(r"\b(?:async\s+)?def\s+([A-Za-z_]\w*)", following)
-                        if function:
-                            name = function.group(1)
-                            break
-                if not name:
-                    name = kind
-                add(name, kind, rel, index + 1, line.strip(), invoked, "registration")
+                scope = ""
+                if kind == "decorator-middleware":
+                    scope = str(name or "").lower()
+                    name = _next_symbol_name(lines, index, _DEF_PATTERN)
+                    kind = ("fastapi-middleware" if scope == "http"
+                            else "sanic-middleware")
+                elif kind == "flask-hook":
+                    name = _next_symbol_name(lines, index, _DEF_PATTERN)
+                elif kind == "sanic-register":
+                    expr = str(name or "").strip()
+                    scope_match = re.search(
+                        r"attach_to\s*=\s*['\"](request|response)['\"]", line
+                    )
+                    scope = scope_match.group(1) if scope_match else ""
+                    if re.search(r"\.(?:before|after)_(?:request|response)$", expr):
+                        sanic_register_hits.append({
+                            "file": rel, "line": index + 1, "snippet": line.strip(),
+                            "invoked": invoked, "scope": scope,
+                        })
+                        continue
+                    name = expr.rsplit(".", 1)[-1] or "Sanic 动态中间件"
+                    kind = "sanic-middleware"
+                add(name, kind, rel, index + 1, line.strip(), invoked,
+                    "registration", scope)
+        if suffix == ".py":
+            tuple_match = re.search(
+                r"\bMIDDLEWARE_TUPLE\s*(?::[^=\n]+)?=\s*[\(\[]([^\)\]]*)[\)\]]",
+                text, re.S,
+            )
+            if tuple_match:
+                tuple_line = text.count("\n", 0, tuple_match.start()) + 1
+                for name in re.findall(r"\b([A-Z][A-Za-z0-9_]*)\b", tuple_match.group(1)):
+                    middleware_tuple.append({
+                        "name": name, "file": rel, "line": tuple_line,
+                        "snippet": tuple_match.group(0).splitlines()[0].strip(),
+                        "invoked": not _is_commented(
+                            lines[tuple_line - 1] if tuple_line - 1 < len(lines) else "", suffix
+                        ),
+                    })
+            for entry in _django_middleware_entries(text):
+                add(entry["name"], "django-middleware", rel, entry["line"],
+                    entry["snippet"], entry["invoked"], "registration")
 
-    groups = sorted(grouped.values(), key=lambda item: item["name"].casefold())
+    if middleware_tuple:
+        for entry in middleware_tuple:
+            add(entry["name"], "sanic-middleware", entry["file"], entry["line"],
+                entry["snippet"], entry["invoked"], "declaration")
+        for entry in middleware_tuple:
+            for hit in sanic_register_hits:
+                add(entry["name"], "sanic-middleware", hit["file"], hit["line"],
+                    hit["snippet"], hit["invoked"], "registration", hit["scope"])
+    elif sanic_register_hits:
+        for hit in sanic_register_hits:
+            add("Sanic 动态中间件", "sanic-middleware", hit["file"], hit["line"],
+                hit["snippet"], hit["invoked"], "registration", hit["scope"])
+
+    groups = sorted(grouped.values(), key=lambda item: (
+        not item.get("active"), item["name"].casefold()
+    ))
+    commented_hits = []
     for group in groups:
-        group["hits"].sort(key=lambda item: (item["file"], item["line"], item["role"]))
+        group["hits"].sort(key=lambda item: (
+            item["file"], item["line"], item["role"]
+        ))
+        registrations = [hit for hit in group["hits"] if hit["role"] == "registration"]
+        implementations = [hit for hit in group["hits"] if hit["role"] == "implementation"]
+        active_registrations = sum(1 for hit in registrations if hit["invoked"])
+        active_implementations = sum(1 for hit in implementations if hit["invoked"])
+        group["registration_count"] = len(registrations)
+        group["implementation_count"] = len(implementations)
+        group["active_registration_count"] = active_registrations
+        group["commented_registration_count"] = len(registrations) - active_registrations
+        group["implemented_active"] = active_implementations > 0
+        group["unregistered"] = bool(implementations) and not registrations
+        if registrations:
+            group["active"] = active_registrations > 0
+            group["commented"] = active_registrations == 0
+            group["partially_commented"] = 0 < active_registrations < len(registrations)
+        else:
+            group["active"] = active_implementations > 0
+            group["commented"] = not group["active"]
+            group["partially_commented"] = False
+        phase_hits = [hit for hit in registrations if hit["invoked"]] or registrations
+        phases = {hit.get("phase") for hit in phase_hits}
+        if {"请求前", "响应后"}.issubset(phases):
+            group["phase"] = "双向"
+        elif phases:
+            group["phase"] = sorted(phases)[0]
+        for hit in group["hits"]:
+            if not hit["invoked"]:
+                commented_hits.append({
+                    "name": group["name"], "file": hit["file"], "line": hit["line"],
+                    "snippet": hit["snippet"], "framework": group["framework"],
+                    "category": group["category"],
+                })
+
+    active_registrations = sum(g["active_registration_count"] for g in groups)
+    total_registrations = sum(g["registration_count"] for g in groups)
+    commented_registrations = total_registrations - active_registrations
+    unregistered = sum(1 for group in groups if group["unregistered"])
+    warnings = []
+    if not groups:
+        warnings.append("未识别到中间件注册或实现。")
+    else:
+        if commented_registrations:
+            warnings.append(
+                f"{commented_registrations} 处中间件注册语句被注释，"
+                "代码存在但未生效；排查追踪日志缺失时先检查这些位置。"
+            )
+        if unregistered:
+            warnings.append(
+                f"{unregistered} 个中间件实现未找到注册点，可能未被框架加载。"
+            )
+        if not active_registrations:
+            warnings.append("当前未发现已生效的中间件注册。")
+    overview = {
+        "by_framework": _middleware_breakdown(groups, "framework"),
+        "by_category": _middleware_breakdown(groups, "category"),
+        "by_phase": _middleware_breakdown(groups, "phase"),
+        "commented_hits": commented_hits,
+        "warnings": warnings,
+    }
     return {
         "groups": groups,
-        "stats": {"names": len(groups),
-                  "active": sum(not item["commented"] for item in groups),
-                  "commented": sum(item["commented"] for item in groups)},
+        "stats": {
+            "names": len(groups),
+            "active": sum(1 for group in groups if group["active"]),
+            "commented": sum(1 for group in groups if group["commented"]),
+            "registrations": total_registrations,
+            "active_registrations": active_registrations,
+            "commented_registrations": commented_registrations,
+            "implementations": sum(1 for group in groups if group["implementation_count"]),
+            "unregistered": unregistered,
+            "frameworks": len({group["framework"] for group in groups}),
+            "categories": len({group["category"] for group in groups}),
+        },
+        "overview": overview,
     }
 
 
@@ -346,13 +936,62 @@ def _git_context(project):
     return root, result.returncode == 0 and result.stdout.strip() == "true"
 
 
+def _decoration_tags(decorations):
+    tags = []
+    for match in re.finditer(r"tag:\s*([^,]+)", decorations or ""):
+        name = match.group(1).strip()
+        if name and name not in tags:
+            tags.append(name)
+    return tags
+
+
+def _git_tags(root):
+    """List tags with release boundaries and commits since the previous tag."""
+    result = _git(root, [
+        "for-each-ref", "refs/tags", "--sort=-creatordate",
+        "--format=%(refname:short)\x1f%(objectname)\x1f%(*objectname)"
+        "\x1f%(creatordate:iso-strict)\x1f%(*subject)\x1f%(subject)",
+    ])
+    if result.returncode:
+        return []
+    tags = []
+    for line in result.stdout.splitlines():
+        parts = line.split("\x1f", 5)
+        if len(parts) < 5 or not parts[0].strip():
+            continue
+        name, obj, peeled, date, commit_subject = parts[:5]
+        subject = (parts[5] if len(parts) > 5 else "").strip()
+        tags.append({
+            "name": name.strip(),
+            "commit": (peeled or obj).strip(),
+            "short": (peeled or obj).strip()[:10],
+            "date": date.strip(),
+            "subject": commit_subject.strip() or subject,
+            "commits": 0,
+        })
+    previous = None
+    for tag in reversed(tags):
+        args = ["rev-list", "--count", tag["commit"]]
+        if previous:
+            args += ["--not", previous]
+        count = _git(root, args)
+        if count.returncode == 0:
+            try:
+                tag["commits"] = int(count.stdout.strip() or 0)
+            except ValueError:
+                tag["commits"] = 0
+        previous = tag["commit"]
+    return tags
+
+
 def git_archaeology(project, max_commits=800):
     max_commits = min(2000, max(1, int(max_commits)))
     root, is_repo = _git_context(project)
     empty = {
         "is_repo": is_repo, "total_commits": 0, "branch": "", "trend": [],
         "first_commit": None, "last_commit": None, "contributors": [],
-        "months": [], "hot_files": [], "recent": [],
+        "months": [], "hot_files": [], "recent": [], "commits": [],
+        "tags": [], "tag_count": 0,
         "stats": {"top_contributor_share": 0.0},
     }
     if not is_repo:
@@ -363,15 +1002,19 @@ def git_archaeology(project, max_commits=800):
     total = int(total_result.stdout.strip() or 0)
     branch_result = _git(root, ["branch", "--show-current"])
     branch = branch_result.stdout.strip() if branch_result.returncode == 0 else ""
+    tags = _git_tags(root)
     log_args = ["log", "--all", f"-n{max_commits}",
-                "--format=%H%x1f%aI%x1f%an%x1f%s"]
+                "--format=%H%x1f%aI%x1f%an%x1f%s%x1f%D"]
     logs = _git(root, log_args)
     records = []
     for line in logs.stdout.splitlines():
-        parts = line.split("\x1f", 3)
-        if len(parts) == 4:
-            records.append({"sha": parts[0], "date": parts[1],
-                            "author": parts[2], "subject": parts[3]})
+        parts = line.split("\x1f", 4)
+        if len(parts) >= 4:
+            records.append({
+                "sha": parts[0], "date": parts[1], "author": parts[2],
+                "subject": parts[3],
+                "tags": _decoration_tags(parts[4] if len(parts) > 4 else ""),
+            })
     contributor_counts = {}
     for row in _git(root, ["shortlog", "-sne", "--all"]).stdout.splitlines():
         match = re.match(r"\s*(\d+)\s+(.+)", row)
@@ -424,6 +1067,7 @@ def git_archaeology(project, max_commits=800):
             for month, count in sorted(month_counts.items())
         ],
         "hot_files": hot_files, "recent": records[:20],
+        "commits": records[:300], "tags": tags, "tag_count": len(tags),
         "stats": {"top_contributor_share":
                   (contributors[0]["commits"] / contributor_total) if contributor_total else 0.0},
     }
@@ -497,6 +1141,9 @@ def git_file_history(project, rel_path, max_commits=30, explain=False, force=Fal
                                     "--unified=2", item["sha"], "--", item["_path"]])
                 item["patch_excerpt"] = patch.stdout[:2400]
                 item["hunk_count"] = sum(line.startswith("@@") for line in patch.stdout.splitlines())
+        item["path"] = item["_path"]
+        if item["_rename"]:
+            item["old_path"] = item["_rename"]["from"]
         del item["_path"]
         del item["_rename"]
     ai = {"items": [], "cached": False}
@@ -506,6 +1153,218 @@ def git_file_history(project, rel_path, max_commits=30, explain=False, force=Fal
         "file": relative, "total_commits": len(commits), "commits": commits,
         "stats": {"authors": len(authors), "added": total_added, "removed": total_removed},
         "ai": ai, "is_repo": True,
+    }
+
+
+def _resolve_commit(root, sha):
+    text = str(sha or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{4,40}", text):
+        raise ValueError("sha 不合法")
+    result = _git(root, ["rev-parse", "--verify", f"{text}^{{commit}}"])
+    if result.returncode:
+        raise ValueError("找不到该提交")
+    return result.stdout.strip()
+
+
+def _commit_parent(root, sha):
+    result = _git(root, ["rev-parse", "--verify", f"{sha}^"])
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _numstat_target(path):
+    rename = re.search(r"\{(.+?) => (.+?)\}", path)
+    if rename:
+        prefix, suffix = path[:rename.start()], path[rename.end():]
+        return prefix + rename.group(2) + suffix
+    if " => " in path:
+        return path.split(" => ", 1)[1]
+    return path
+
+
+def _commit_status(code):
+    return {
+        "A": "added", "M": "modified", "D": "deleted",
+        "R": "renamed", "C": "copied", "T": "typechange",
+    }.get((code or "M")[:1].upper(), "modified")
+
+
+def _commit_files(root, sha, parent):
+    if parent:
+        statuses = _git(root, ["diff", "--name-status", "-M", "--no-ext-diff", parent, sha])
+        numstats = _git(root, ["diff", "--numstat", "-M", "--no-ext-diff", parent, sha])
+    else:
+        statuses = _git(root, ["diff-tree", "--root", "--no-commit-id", "-r",
+                               "--name-status", "-M", sha])
+        numstats = _git(root, ["diff-tree", "--root", "--no-commit-id", "-r",
+                               "--numstat", "-M", sha])
+    stats = {}
+    for line in numstats.stdout.splitlines():
+        columns = line.split("\t")
+        if len(columns) < 3:
+            continue
+        target = _numstat_target("\t".join(columns[2:]))
+        binary = columns[0] == "-" or columns[1] == "-"
+        stats[target] = {
+            "added": 0 if binary else int(columns[0] or 0),
+            "removed": 0 if binary else int(columns[1] or 0),
+            "binary": binary,
+        }
+    files = []
+    for line in statuses.stdout.splitlines():
+        columns = line.split("\t")
+        if len(columns) < 2:
+            continue
+        code = columns[0].strip()
+        if code[:1].upper() in {"R", "C"} and len(columns) >= 3:
+            old_path, path = columns[1], columns[2]
+        else:
+            old_path, path = None, columns[-1]
+        row = {
+            "path": path, "old_path": old_path,
+            "status": _commit_status(code), "code": code[:1].upper() or "M",
+        }
+        row.update(stats.get(path, {"added": 0, "removed": 0, "binary": False}))
+        files.append(row)
+    return files
+
+
+def git_commit(project, sha):
+    """Describe one commit and every file it changed."""
+    root, is_repo = _git_context(project)
+    if not is_repo:
+        raise ValueError("当前目录不是 Git 仓库")
+    full = _resolve_commit(root, sha)
+    meta = _git(root, ["show", "-s", "--format=%H%x1f%aI%x1f%an%x1f%s", full])
+    parts = meta.stdout.strip().split("\x1f", 3)
+    if len(parts) < 4:
+        raise ValueError("无法读取提交信息")
+    parent = _commit_parent(root, full)
+    files = _commit_files(root, full, parent)
+    tag_result = _git(root, ["tag", "--points-at", full])
+    tags = [line.strip() for line in tag_result.stdout.splitlines() if line.strip()]
+    return {
+        "sha": parts[0], "short": parts[0][:10], "date": parts[1],
+        "author": parts[2], "subject": parts[3], "parent": parent,
+        "tags": tags, "files": files[:500],
+        "stats": {
+            "files": len(files),
+            "added": sum(item["added"] for item in files),
+            "removed": sum(item["removed"] for item in files),
+        },
+    }
+
+
+def _repo_path(value):
+    text = str(value or "").replace("\\", "/").strip()
+    if not text:
+        raise ValueError("缺少 file 参数")
+    if text.startswith("/") or ".." in Path(text).parts:
+        raise ValueError("file 必须是项目内相对路径")
+    return text
+
+
+def _git_blob(root, revision, path, max_chars=300000):
+    result = _git(root, ["show", f"{revision}:{path}"], timeout=20)
+    if result.returncode:
+        return None
+    text = result.stdout
+    return {
+        "text": text[:max_chars],
+        "binary": "\x00" in text,
+        "truncated": len(text) > max_chars,
+    }
+
+
+def _rename_source(root, parent, sha, path):
+    result = _git(root, ["diff", "--name-status", "-M", "--no-ext-diff", parent, sha])
+    for line in result.stdout.splitlines():
+        columns = line.split("\t")
+        if len(columns) >= 3 and columns[0][:1].upper() in {"R", "C"} and columns[2] == path:
+            return columns[1]
+    return None
+
+
+def _diff_rows(old_text, new_text, line_limit=2500):
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    truncated = len(old_lines) > line_limit or len(new_lines) > line_limit
+    old_cmp, new_cmp = old_lines[:line_limit], new_lines[:line_limit]
+    matcher = difflib.SequenceMatcher(None, old_cmp, new_cmp)
+    rows = []
+    for kind, i1, i2, j1, j2 in matcher.get_opcodes():
+        if kind == "equal":
+            for offset in range(i2 - i1):
+                rows.append({"kind": "equal", "old_no": i1 + offset + 1,
+                             "new_no": j1 + offset + 1,
+                             "old": old_cmp[i1 + offset], "new": new_cmp[j1 + offset]})
+        elif kind == "delete":
+            for index in range(i1, i2):
+                rows.append({"kind": "delete", "old_no": index + 1,
+                             "new_no": None, "old": old_cmp[index], "new": ""})
+        elif kind == "insert":
+            for index in range(j1, j2):
+                rows.append({"kind": "insert", "old_no": None,
+                             "new_no": index + 1, "old": "", "new": new_cmp[index]})
+        else:
+            common = min(i2 - i1, j2 - j1)
+            for offset in range(common):
+                rows.append({"kind": "change", "old_no": i1 + offset + 1,
+                             "new_no": j1 + offset + 1,
+                             "old": old_cmp[i1 + offset], "new": new_cmp[j1 + offset]})
+            for index in range(i1 + common, i2):
+                rows.append({"kind": "delete", "old_no": index + 1,
+                             "new_no": None, "old": old_cmp[index], "new": ""})
+            for index in range(j1 + common, j2):
+                rows.append({"kind": "insert", "old_no": None,
+                             "new_no": index + 1, "old": "", "new": new_cmp[index]})
+    return rows, truncated, len(old_lines), len(new_lines)
+
+
+def git_file_diff(project, sha, rel_path, old_path=None):
+    """Side-by-side line diff of one file between a commit and its parent."""
+    root, is_repo = _git_context(project)
+    if not is_repo:
+        raise ValueError("当前目录不是 Git 仓库")
+    full = _resolve_commit(root, sha)
+    rel = _repo_path(rel_path)
+    parent = _commit_parent(root, full)
+    new_blob = _git_blob(root, full, rel)
+    old_rel = _repo_path(old_path) if old_path else rel
+    old_blob = _git_blob(root, parent, old_rel) if parent else None
+    if old_blob is None and parent and not old_path:
+        detected = _rename_source(root, parent, full, rel)
+        if detected:
+            old_rel = detected
+            old_blob = _git_blob(root, parent, old_rel)
+    if new_blob is None and old_blob is None:
+        raise ValueError("该提交中找不到此文件")
+    if old_blob is None:
+        status = "added"
+    elif new_blob is None:
+        status = "deleted"
+    elif old_rel != rel:
+        status = "renamed"
+    else:
+        status = "modified"
+    old_text = (old_blob or {}).get("text", "")
+    new_text = (new_blob or {}).get("text", "")
+    binary = bool((old_blob or {}).get("binary") or (new_blob or {}).get("binary"))
+    rows, line_truncated = [], False
+    old_count = len(old_text.splitlines())
+    new_count = len(new_text.splitlines())
+    if not binary:
+        rows, line_truncated, old_count, new_count = _diff_rows(old_text, new_text)
+    truncated = line_truncated or bool(
+        (old_blob or {}).get("truncated") or (new_blob or {}).get("truncated")
+    )
+    added = sum(1 for row in rows if row["kind"] in {"insert", "change"})
+    removed = sum(1 for row in rows if row["kind"] in {"delete", "change"})
+    return {
+        "sha": full, "short": full[:10], "parent": parent,
+        "file": rel, "old_path": old_rel if old_rel != rel else None,
+        "status": status, "binary": binary, "truncated": truncated,
+        "rows": rows, "old_lines": old_count, "new_lines": new_count,
+        "stats": {"added": added, "removed": removed},
     }
 
 
@@ -708,8 +1567,13 @@ def architecture(project, limit=1200):
 
     by_id = {node["id"]: node for node in nodes}
     by_layer = {}
+    file_nodes = {}
     for node in nodes:
-        if inventory.is_noise_path(node.get("file_path") or ""):
+        file_path = node.get("file_path") or ""
+        if inventory.is_noise_path(file_path):
+            continue
+        # 隐藏目录（.agents/.claude/.venv 等）不是系统架构的一部分。
+        if any(part.startswith(".") for part in file_path.replace("\\", "/").split("/") if part):
             continue
         layer_name = _architecture_layer(node.get("file_path"))
         row = by_layer.setdefault(layer_name, {
@@ -725,12 +1589,10 @@ def architecture(project, limit=1200):
             "kind": node.get("kind") or "", "file_path": node.get("file_path") or "",
             "line": node.get("start_line") or 0, "calls": degree.get(node["id"], 0),
         })
+        file_nodes.setdefault(file_path, []).append(node)
 
     layers = []
-    layer_by_file = {}
     for layer_name, layer in by_layer.items():
-        for file_path in layer["_files"]:
-            layer_by_file[file_path] = layer_name
         symbols = sorted(
             layer["symbols"], key=lambda item: (-item["calls"], item["file_path"], item["line"])
         )[:8]
@@ -741,19 +1603,60 @@ def architecture(project, limit=1200):
         })
     layers.sort(key=lambda item: (-item["count"], item["name"].casefold()))
     layers = layers[:limit]
-    included_layers = {item["name"] for item in layers}
+
+    # 架构图组件按技术能力 / 业务边界聚合；目录层级只作为明细层。
+    file_component = {}
+    component_rows = {}
+    for file_path, node_list in file_nodes.items():
+        layer_name = _architecture_layer(file_path)
+        names = [
+            node.get("qualified_name") or node.get("name") or ""
+            for node in node_list
+        ]
+        semantic = _semantic_component(file_path, names, layer_name)
+        component_name = semantic["name"]
+        row = component_rows.setdefault(component_name, {
+            "name": component_name, "role": semantic["role"],
+            "kind": semantic["kind"], "container": semantic["container"],
+            "tier": semantic.get("tier") or "backend",
+            "semantic_key": semantic.get("semantic_key") or "",
+            "symbols": 0, "files": set(), "layers": set(),
+            "sample": "", "sample_line": 1, "sample_count": 0,
+        })
+        row["symbols"] += len(node_list)
+        row["files"].add(file_path)
+        row["layers"].add(layer_name)
+        file_component[file_path] = component_name
+        if len(node_list) > row["sample_count"]:
+            sample_node = node_list[0]
+            row["sample"] = file_path
+            row["sample_line"] = sample_node.get("start_line") or 1
+            row["sample_count"] = len(node_list)
+    components = []
+    for row in sorted(component_rows.values(),
+                      key=lambda item: (-item["symbols"], item["name"].casefold())):
+        components.append({
+            "name": row["name"], "role": row["role"],
+            "symbols": row["symbols"], "layers": len(row["layers"]),
+            "files": len(row["files"]), "kind": row["kind"],
+            "container": row["container"], "tier": row["tier"],
+            "semantic_key": row["semantic_key"],
+            "evidence": row["sample"], "evidence_line": row["sample_line"],
+        })
 
     flow_weights = {}
     for source_id, target_id in calls:
         source, target = by_id.get(source_id), by_id.get(target_id)
         if not source or not target:
             continue
-        source_layer = layer_by_file.get(source.get("file_path"))
-        target_layer = layer_by_file.get(target.get("file_path"))
-        if (source_layer and target_layer and source_layer != target_layer
-                and source_layer in included_layers and target_layer in included_layers):
-            key = (source_layer, target_layer)
-            flow_weights[key] = flow_weights.get(key, 0) + 1
+        source_component = file_component.get(source.get("file_path"))
+        target_component = file_component.get(target.get("file_path"))
+        if not source_component or not target_component:
+            continue
+        if source_component == target_component:
+            continue
+        key = (source_component, target_component)
+        flow_weights[key] = flow_weights.get(key, 0) + 1
     flows = [
         {"from": source, "to": target, "weight": weight}
         for (source, target), weight in sorted(
@@ -761,30 +1664,58 @@ def architecture(project, limit=1200):
         )
     ]
     external = inventory.external_systems(project["root"])
-    components = [
-        {"name": layer["name"], "role": layer["roles"], "symbols": layer["count"]}
-        for layer in layers
-    ]
     datastores = [
         {"category": item["category"], "systems": sorted({
             hit["name"] for hit in item.get("hits", [])
         }), "count": item.get("count", 0)}
         for item in external if item.get("category") in {"database", "cache", "object_storage"}
     ]
+    external_weights = {}
+    for item in external:
+        category = item.get("category") or ""
+        for hit in item.get("hits", []):
+            component_name = file_component.get(hit.get("file_path"))
+            if not component_name:
+                continue
+            system = hit.get("name") or category
+            key = (component_name, system, category)
+            external_weights[key] = external_weights.get(key, 0) + 1
+    external_edges = [
+        {"from": source, "to": target, "category": category, "weight": weight}
+        for (source, target, category), weight in sorted(
+            external_weights.items(), key=lambda item: (-item[1], item[0])
+        )
+    ]
+    # 配置命中通常位于仓库根目录，无法映射到具体代码组件；
+    # 此时用“数据层组件 → 数据存储”的分层关系补出外部依赖边，并标注为推断。
+    if not external_edges and datastores:
+        data_components = [item for item in components if item.get("container") == "data"]
+        for component in data_components:
+            for store in datastores:
+                for system in (store.get("systems") or [])[:2]:
+                    external_edges.append({
+                        "from": component["name"], "to": system,
+                        "category": store.get("category") or "",
+                        "weight": 1, "heuristic": True,
+                    })
     mermaid = ["flowchart LR"]
-    for layer in layers:
-        label = f'{layer["name"]}\\n{layer["roles"]} ({layer["count"]})'
-        mermaid.append(f'  {_mermaid_id(layer["name"])}["{label.replace(chr(34), chr(39))}"]')
+    for component in components:
+        label = f'{component["name"]}\\n{component["role"]} ({component["symbols"]})'
+        mermaid.append(
+            f'  {_mermaid_id(component["name"])}["{label.replace(chr(34), chr(39))}"]'
+        )
     for edge in flows:
         mermaid.append(
             f'  {_mermaid_id(edge["from"])} -->|{edge["weight"]}| {_mermaid_id(edge["to"])}'
         )
     return {
         "layers": layers, "flows": flows, "external": external,
+        "external_edges": external_edges,
         "components": components, "datastores": datastores,
         "mermaid": "\n".join(mermaid),
-        "stats": {"layers": len(layers), "flows": len(flows), "components": len(components),
-                  "symbols": sum(layer["count"] for layer in layers)},
+        "stats": {"layers": len(layers), "components": len(components),
+                  "flows": len(flows), "external_edges": len(external_edges),
+                  "symbols": sum(row["symbols"] for row in component_rows.values())},
     }
 
 
@@ -818,6 +1749,151 @@ def _entity_table_name(root, node):
         header,
     )
     return match.group(1) if match else default
+
+
+def _py_unparse(node):
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return ""
+
+
+def _py_literal(node):
+    try:
+        return ast.literal_eval(node)
+    except Exception:
+        return None
+
+
+def _py_call_name(node):
+    if not isinstance(node, ast.Call):
+        return ""
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def _py_type_name(node):
+    if node is None:
+        return "Object"
+    text = _py_unparse(node)
+    if isinstance(node, ast.Call):
+        return _py_call_name(node) or text
+    generic = re.search(r"<([\w.$]+)|\[([\w.$]+)", text)
+    if generic:
+        return generic.group(1) or generic.group(2) or text
+    return text.rsplit(".", 1)[-1] or "Object"
+
+
+def _py_model_metadata(root, file_path):
+    """解析 SQLAlchemy / Django / Pydantic 模型的字段和关系。"""
+    path = (Path(root) / str(file_path or ""))
+    try:
+        path = path.resolve()
+        path.relative_to(Path(root).resolve())
+        source = path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return {}
+    try:
+        module = ast.parse(source)
+    except SyntaxError:
+        return {}
+    result = {}
+    for cls in [node for node in ast.walk(module) if isinstance(node, ast.ClassDef)]:
+        table = ""
+        fields, relationships = [], []
+        for stmt in cls.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
+                    and isinstance(stmt.targets[0], ast.Name):
+                name = stmt.targets[0].id
+                if name == "__tablename__":
+                    table = str(_py_literal(stmt.value) or "")
+                    continue
+                value = stmt.value
+                if not isinstance(value, ast.Call):
+                    continue
+                func_name = _py_call_name(value)
+                if func_name == "Column":
+                    type_name = "Object"
+                    foreign_key = ""
+                    primary = name == "id"
+                    nullable = True
+                    comment = ""
+                    for arg in value.args:
+                        inner = _py_call_name(arg)
+                        if inner == "ForeignKey" and arg.args:
+                            foreign_key = str(_py_literal(arg.args[0]) or "")
+                        elif not type_name or type_name == "Object":
+                            type_name = _py_type_name(arg)
+                    for keyword in value.keywords:
+                        if keyword.arg == "ForeignKey" and keyword.value.args:
+                            foreign_key = str(_py_literal(keyword.value.args[0]) or "")
+                        elif keyword.arg == "primary_key":
+                            primary = bool(_py_literal(keyword.value))
+                        elif keyword.arg == "nullable":
+                            nullable = bool(_py_literal(keyword.value))
+                        elif keyword.arg == "comment":
+                            comment = str(_py_literal(keyword.value) or "")
+                    fields.append({
+                        "name": name, "type": type_name, "start_line": stmt.lineno,
+                        "signature": f"{type_name} {name}", "return_type": "",
+                        "primary_key": primary, "required": not nullable,
+                        "comment": comment,
+                    })
+                    if foreign_key:
+                        relationships.append({
+                            "target_name": "", "table": foreign_key.split(".")[0],
+                            "field": name, "kind": "foreign-key",
+                            "cardinality": "many-to-one",
+                        })
+                elif func_name in {"relationship", "backref"}:
+                    target = ""
+                    if value.args:
+                        target = str(_py_literal(value.args[0]) or _py_unparse(value.args[0]))
+                    for keyword in value.keywords:
+                        if keyword.arg in {"argument", "back_populates"} and not target:
+                            target = str(_py_literal(keyword.value) or "")
+                    plural = name.endswith("s") or name.endswith("_list")
+                    relationships.append({
+                        "target_name": target, "table": "",
+                        "field": name, "kind": "relationship",
+                        "cardinality": "one-to-many" if plural else "many-to-one",
+                    })
+                elif func_name in {"ForeignKey", "OneToOneField", "ManyToManyField"}:
+                    target = ""
+                    if value.args:
+                        literal = _py_literal(value.args[0])
+                        target = str(literal if literal is not None
+                                     else _py_unparse(value.args[0]))
+                    fields.append({
+                        "name": name, "type": func_name, "start_line": stmt.lineno,
+                        "signature": f"{func_name} {name}", "return_type": "",
+                        "primary_key": name == "id", "required": True, "comment": "",
+                    })
+                    relationships.append({
+                        "target_name": target, "table": target.split(".")[0],
+                        "field": name, "kind": "foreign-key",
+                        "cardinality": "many-to-one" if func_name != "ManyToManyField" else "one-to-many",
+                    })
+            elif isinstance(stmt, ast.AnnAssign) \
+                    and isinstance(stmt.target, ast.Name):
+                name = stmt.target.id
+                annotation = _py_unparse(stmt.annotation)
+                if not annotation or name.startswith("_"):
+                    continue
+                required = stmt.value is None
+                fields.append({
+                    "name": name, "type": _py_type_name(stmt.annotation),
+                    "start_line": stmt.lineno,
+                    "signature": f"{name}: {annotation}", "return_type": "",
+                    "primary_key": name == "id", "required": required, "comment": "",
+                })
+        result[cls.name] = {"table": table, "fields": fields,
+                            "relationships": relationships}
+    return result
 
 
 def er_diagram(project, limit=300):
@@ -860,12 +1936,26 @@ def er_diagram(project, limit=300):
     for node in candidates:
         by_name.setdefault((node.get("name") or "").casefold(), []).append(node)
         by_name.setdefault((node.get("qualified_name") or "").casefold(), []).append(node)
+    python_meta = {}
+    python_relationships = {}
+    for file_path in sorted({node["file_path"] for node in candidates
+                             if str(node.get("file_path") or "").endswith(".py")}):
+        metadata = _py_model_metadata(project["root"], file_path)
+        for name, info in metadata.items():
+            python_meta[(file_path, name)] = info
     fields_by_id, entities = {}, []
     fields_con = sqlite3.connect(f"file:{project['db']}?mode=ro", uri=True)
     fields_con.row_factory = sqlite3.Row
     try:
         for node in candidates:
-            fields = flow._class_fields(fields_con, node.get("name"), node.get("file_path"))
+            meta = python_meta.get((node["file_path"], node["name"]))
+            if meta:
+                fields = [dict(item) for item in meta["fields"]]
+                table_name = meta["table"]
+                python_relationships[node["id"]] = meta["relationships"]
+            else:
+                fields = flow._class_fields(fields_con, node.get("name"), node.get("file_path"))
+                table_name = ""
             inherited_from = []
             for edge in ext_edges:
                 if edge["source"] != node["id"]:
@@ -888,7 +1978,8 @@ def er_diagram(project, limit=300):
                 declaration = " ".join(str(field.get(key) or "")
                                        for key in ("signature", "type", "return_type"))
                 annotations = re.findall(r"@[\w.]+(?:\([^)]*\))?", declaration)
-                primary = bool(re.search(r"@(?:Id|EmbeddedId)\b", declaration)
+                primary = bool(field.get("primary_key")
+                               or re.search(r"@(?:Id|EmbeddedId)\b", declaration)
                                or (field.get("name") or "").casefold() == "id")
                 columns.append({
                     "name": field.get("name") or "", "type": field.get("type") or "Object",
@@ -898,7 +1989,8 @@ def er_diagram(project, limit=300):
             entities.append({
                 "id": node["id"], "name": node.get("name") or "",
                 "qualified_name": node.get("qualified_name") or node.get("name") or "",
-                "kind": node.get("kind") or "", "table": _entity_table_name(project["root"], node),
+                "kind": node.get("kind") or "",
+                "table": table_name or _entity_table_name(project["root"], node),
                 "file_path": node.get("file_path") or "", "line": node.get("start_line") or 0,
                 "fields": columns, "inherited_from": inherited_from,
             })
@@ -952,6 +2044,40 @@ def er_diagram(project, limit=300):
                     "source_name": source.get("name") or "", "target_name": target.get("name") or "",
                     "field": "", "kind": "references", "cardinality": "unknown",
                 })
+    entity_by_name = {}
+    entity_by_table = {}
+    for entity in entities:
+        entity_by_name.setdefault(str(entity.get("name") or "").casefold(), entity)
+        entity_by_table.setdefault(str(entity.get("table") or "").casefold(), entity)
+    relation_seen = set()
+    relation_pairs = set()
+    for node in candidates:
+        for relation in python_relationships.get(node["id"], []):
+            target = None
+            target_name = str(relation.get("target_name") or "").rsplit(".", 1)[-1]
+            if target_name:
+                target = entity_by_name.get(target_name.casefold())
+            if not target and relation.get("table"):
+                target = entity_by_table.get(str(relation["table"]).casefold())
+            if not target or target["id"] == node["id"]:
+                continue
+            pair = (node["id"], target["id"])
+            if pair in relation_pairs:
+                continue
+            relation_pairs.add(pair)
+            key = (node["id"], target["id"], relation.get("field") or "",
+                   relation.get("kind") or "")
+            if key in relation_seen:
+                continue
+            relation_seen.add(key)
+            relationships.append({
+                "source": node["id"], "target": target["id"],
+                "source_name": node.get("name") or "",
+                "target_name": target.get("name") or "",
+                "field": relation.get("field") or "",
+                "kind": relation.get("kind") or "relationship",
+                "cardinality": relation.get("cardinality") or "unknown",
+            })
     mermaid = ["erDiagram"]
     for entity in entities:
         mermaid.append(f'  {_mermaid_id(entity["table"])} {{')

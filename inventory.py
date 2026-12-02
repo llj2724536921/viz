@@ -125,12 +125,21 @@ def dir_tree(db_path, max_depth=3):
             continue
         valid_files.add(path)
         parts = path.split("/")
-        for depth in range(1, min(max_depth, len(parts)) + 1):
+        # 只聚合目录前缀，不能把文件名本身当成目录。
+        for depth in range(1, min(max_depth, len(parts) - 1) + 1):
             directory = "/".join(parts[:depth])
             row = dirs.setdefault(directory, {"path": directory, "files": set(), "symbols": 0, "kinds": Counter()})
             row["files"].add(path)
             row["symbols"] += count
             row["kinds"][kind or "unknown"] += count
+    file_types = {directory: Counter() for directory in dirs}
+    for path in valid_files:
+        ext = Path(path).suffix.lower() or "(无扩展名)"
+        parts = path.split("/")
+        for depth in range(1, min(max_depth, len(parts) - 1) + 1):
+            counter = file_types.get("/".join(parts[:depth]))
+            if counter is not None:
+                counter[ext] += 1
     result = []
     for path, row in dirs.items():
         dominant = row["kinds"].most_common(1)[0][0] if row["kinds"] else ""
@@ -143,6 +152,11 @@ def dir_tree(db_path, max_depth=3):
             "dominant_kind": dominant,
             "role": role,
             "reason": reason,
+            "examples": sorted(row["files"])[:3],
+            "file_types": [
+                {"ext": ext, "files": count}
+                for ext, count in file_types[path].most_common(8)
+            ],
         })
     result.sort(key=lambda item: (item["depth"], -item["symbols"], item["path"].casefold()))
     return {"items": result, "stats": {"directories": len(result), "files": len(valid_files)}}

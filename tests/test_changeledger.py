@@ -79,7 +79,14 @@ class ChangeLedgerTests(unittest.TestCase):
                 self.assertEqual(by_node["node_id"], "node-1")
                 again = changeledger.ingest("ledger-test", project)
                 self.assertEqual(again["units"], 1)
-                self.assertEqual(changeledger.get_change("ledger-test", item["id"]), item)
+                stored = changeledger.get_change("ledger-test", item["id"])
+                enriched = {"node_id", "callers", "routes", "risk", "risk_reasons"}
+                self.assertEqual(
+                    {k: v for k, v in stored.items() if k not in enriched},
+                    {k: v for k, v in item.items() if k not in enriched},
+                )
+                # 图索引可用后，变更单元应绑定节点并补影响指标
+                self.assertEqual(stored["node_id"], "node-1")
 
                 base = subprocess.run(
                     ["git", "rev-parse", "HEAD"], cwd=root, check=True,

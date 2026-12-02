@@ -55,14 +55,14 @@ CAPABILITIES = (
     "ledger-export", "ledger-verify", "ledger-queue", "ledger-consume",
     "git-hook", "git-branches", "learn-session", "learn-session-get",
     "learn-answer", "learn-wrongbook", "learn-wrongbook-reset",
-    "learn-practice-stats",
+    "learn-practice-stats", "chat-memory", "chat-memory-clear",
 )
 API_ACTION_RE = re.compile(
     r"^/api/projects/([^/]+)/("
     r"sync|reindex|build-search|summary-all|summary-status|summary-stop|summary-covered|"
     r"stats|overview|search|search-graph|graph|nodes|source|inventory|"
     r"hotspots|routes|routes-rebuild|route-info|flow|mindmap|project-flow|"
-    r"project-mindmap|node-route|chat|chat-clear|flow-annotate|knowledge|"
+    r"project-mindmap|node-route|chat|chat-clear|chat-memory|chat-memory-clear|flow-annotate|knowledge|"
     r"knowledge-map|concepts|concept|impact|learning-path|quiz|review|review-grade|"
     r"review-history|learn-units|learn-build|learn-unit|learn-coverage|learn-retell|"
     r"learn-retell-stats|learn-bank|learn-bank-build|learn-bank-health|learn-bank-q|"
@@ -73,7 +73,7 @@ API_ACTION_RE = re.compile(
     r"ledger-brief|ledger-quiz|ledger-quiz-grade|ledger-quiz-progress|ledger-export|"
     r"ledger-verify|ledger-queue|ledger-consume|git-hook|git-branches|git-checkout|"
     r"api-table|architecture|er|config-switches|middlewares|faq|manual|"
-    r"git-archaeology|git-file-history)$"
+    r"git-archaeology|git-file-history|git-commit|git-file-diff)$"
 )
 
 # ---------------------------------------------------------------- 后台任务
@@ -1146,6 +1146,38 @@ class Handler(BaseHTTPRequestHandler):
                     _send(self, _err(str(error)))
                     return
                 _send(self, _json({"ok": True, "history": result}))
+            elif action == "git-commit":
+                if method != "GET":
+                    _send(self, _err("method not allowed", 405))
+                    return
+                sha = (qs.get("sha") or [""])[0]
+                if not sha:
+                    _send(self, _err("缺少参数：sha"))
+                    return
+                try:
+                    result = topics.git_commit(project, sha)
+                except ValueError as error:
+                    _send(self, _err(str(error)))
+                    return
+                _send(self, _json({"ok": True, "commit": result}))
+            elif action == "git-file-diff":
+                if method != "GET":
+                    _send(self, _err("method not allowed", 405))
+                    return
+                sha = (qs.get("sha") or [""])[0]
+                file_path = (qs.get("file") or [""])[0]
+                if not sha or not file_path:
+                    _send(self, _err("缺少参数：sha / file"))
+                    return
+                old_path = (qs.get("old_path") or [""])[0] or None
+                try:
+                    result = topics.git_file_diff(
+                        project, sha, file_path, old_path=old_path,
+                    )
+                except ValueError as error:
+                    _send(self, _err(str(error)))
+                    return
+                _send(self, _json({"ok": True, "diff": result}))
             elif action == "chat":
                 if method != "POST":
                     _send(self, _err("method not allowed", 405))
@@ -1170,6 +1202,23 @@ class Handler(BaseHTTPRequestHandler):
                     _send(self, _err("method not allowed", 405))
                     return
                 chat.clear_sessions(pid)
+                chat.clear_memory(pid)
+                _send(self, _json({"ok": True}))
+            elif action == "chat-memory":
+                if method != "GET":
+                    _send(self, _err("method not allowed", 405))
+                    return
+                try:
+                    limit = min(50, max(1, int((qs.get("limit") or ["8"])[0])))
+                except ValueError:
+                    limit = 8
+                _send(self, _json({"ok": True, **chat.memory_stats(pid),
+                                   "recent": chat.recent_memories(pid, limit)}))
+            elif action == "chat-memory-clear":
+                if method != "POST":
+                    _send(self, _err("method not allowed", 405))
+                    return
+                chat.clear_memory(pid)
                 _send(self, _json({"ok": True}))
             elif action == "flow-annotate":
                 if method != "POST":
@@ -1772,6 +1821,8 @@ class Handler(BaseHTTPRequestHandler):
                     _send(self, _err("缺少 codegraph 索引", 400))
                     return
                 part = (qs.get("part") or [""])[0]
+                if part == "overview":
+                    part = ""
                 parts = {"tree", "deps", "external", "tests", "entries", "imports"}
                 if part and part not in parts:
                     _send(self, _err(f"未知盘点分区：{part}"))

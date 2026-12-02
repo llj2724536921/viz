@@ -135,6 +135,43 @@ class TopicTests(unittest.TestCase):
         self.assertTrue(groups["disabledGuard"]["commented"])
         self.assertEqual(result["stats"]["names"], 5)
 
+    def test_middlewares_detect_sanic_dynamic_tuple_registration(self):
+        root = Path(self.temp.name) / "sanic-middleware"
+        (root / "middlewares").mkdir(parents=True)
+        (root / "app.py").write_text(
+            "from middlewares import MIDDLEWARE_TUPLE\n"
+            "def register_middleware(app):\n"
+            "    for middle in MIDDLEWARE_TUPLE:\n"
+            "        app.register_middleware(middle.before_request, attach_to='request')\n"
+            "        # app.register_middleware(middle.before_response, attach_to='response')\n",
+            encoding="utf-8",
+        )
+        (root / "middlewares" / "__init__.py").write_text(
+            "MIDDLEWARE_TUPLE = (VerifyTokenMiddleware,)\n",
+            encoding="utf-8",
+        )
+        (root / "middlewares" / "verify.py").write_text(
+            "class VerifyTokenMiddleware(BaseMiddleware):\n"
+            "    async def before_request(self, request):\n"
+            "        return None\n",
+            encoding="utf-8",
+        )
+        result = topics.middlewares({"root": str(root)})
+        groups = {item["name"]: item for item in result["groups"]}
+        self.assertIn("VerifyTokenMiddleware", groups)
+        group = groups["VerifyTokenMiddleware"]
+        self.assertEqual(group["framework"], "Sanic")
+        self.assertEqual(group["category"], "鉴权")
+        self.assertEqual(group["phase"], "请求前")
+        self.assertTrue(group["active"])
+        self.assertTrue(group["partially_commented"])
+        self.assertEqual(group["registration_count"], 2)
+        self.assertEqual(group["implementation_count"], 1)
+        self.assertEqual(result["stats"]["active_registrations"], 1)
+        self.assertGreaterEqual(result["stats"]["commented_registrations"], 1)
+        self.assertTrue(result["overview"]["commented_hits"])
+        self.assertTrue(result["overview"]["by_framework"])
+
     def test_api_table_resolves_handler_and_groups_versioned_paths(self):
         with patch("topics.flow.list_routes", return_value=self.routes):
             result = topics.api_table("demo", self.project)
@@ -161,6 +198,66 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(topics._path_group("/rest/openapi/v2/orders"), "orders")
         self.assertEqual(topics._path_group("/api/v3"), "root")
 
+    def test_architecture_aggregates_technical_modules_instead_of_paths(self):
+        con = sqlite3.connect(self.db_path)
+        try:
+            con.executemany(
+                "INSERT INTO nodes VALUES(?,?,?,?,?,?)",
+                [
+                    ("embed-1", "class", "EmbeddingService", "EmbeddingService",
+                     "app/modules/knowledge/embedding.py", 1),
+                    ("rag-1", "class", "RagRetriever", "RagRetriever",
+                     "app/modules/knowledge/retriever.py", 1),
+                    ("vector-1", "class", "VectorStore", "VectorStore",
+                     "app/modules/knowledge/vector_store.py", 1),
+                    ("agent-1", "class", "AgentExecutor", "AgentExecutor",
+                     "app/modules/agent/executor.py", 1),
+                    ("prompt-1", "class", "PromptBuilder", "PromptBuilder",
+                     "app/modules/prompt/builder.py", 1),
+                    ("nurse-1", "class", "NursingStationService", "NursingStationService",
+                     "app/modules/nursing_station/service.py", 1),
+                    ("api-1", "function", "list_patients", "list_patients",
+                     "app/api/routes.py", 1),
+                    ("service-2", "class", "PatientService", "PatientService",
+                     "app/services/patient_service.py", 1),
+                    ("dao-2", "class", "PatientRepository", "PatientRepository",
+                     "app/dao/patient_repo.py", 1),
+                    ("model-2", "class", "Patient", "Patient",
+                     "app/models/patient.py", 1),
+                    ("test-1", "function", "test_rag_retrieval", "test_rag_retrieval",
+                     "tests/test_rag.py", 1),
+                    ("page-1", "function", "Home", "Home",
+                     "frontend/src/pages/Home.tsx", 1),
+                ],
+            )
+            con.executemany("INSERT INTO edges(source,target,kind) VALUES(?,?,?)", [
+                ("rag-1", "embed-1", "calls"),
+                ("service-2", "dao-2", "calls"),
+            ])
+            con.commit()
+        finally:
+            con.close()
+        with patch("topics.inventory.external_systems", return_value=[]):
+            result = topics.architecture({
+                "db": str(self.db_path), "root": str(self.db_path.parent),
+            })
+        components = {item["name"]: item for item in result["components"]}
+        for name in ("Embedding 向量化", "RAG 检索", "向量存储", "Agent 编排",
+                     "Prompt 管理", "API 接口层", "业务服务", "数据访问",
+                     "数据模型", "测试", "前端页面", "nursing_station"):
+            self.assertIn(name, components)
+        self.assertNotIn("app/modules/knowledge", components)
+        self.assertEqual(components["RAG 检索"]["kind"], "DOMAIN")
+        self.assertEqual(components["Embedding 向量化"]["container"], "application")
+        self.assertEqual(components["前端页面"]["tier"], "frontend")
+        self.assertEqual(components["API 接口层"]["tier"], "backend")
+        self.assertEqual(components["业务服务"]["tier"], "backend")
+        self.assertEqual(components["测试"]["tier"], "shared")
+        self.assertEqual(components["nursing_station"]["tier"], "backend")
+        flows = {(item["from"], item["to"]): item["weight"] for item in result["flows"]}
+        self.assertEqual(flows[("RAG 检索", "Embedding 向量化")], 1)
+        self.assertEqual(flows[("业务服务", "数据访问")], 1)
+
     def test_git_archaeology_and_file_history_report_local_git_facts(self):
         root = Path(self.temp.name) / "git-project"
         root.mkdir()
@@ -184,6 +281,8 @@ class TopicTests(unittest.TestCase):
             "git", "-C", str(root), "-c", "user.name=Test Author",
             "-c", "user.email=test@example.com", "commit", "-m", "rename file",
         ], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(root), "tag", "v1.0"],
+                       check=True, capture_output=True, text=True)
 
         project = {"root": str(root)}
         archaeology = topics.git_archaeology(project, max_commits=10)
@@ -193,6 +292,21 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(archaeology["contributors"][0]["name"], "Test Author <test@example.com>")
         self.assertEqual(archaeology["hot_files"][0]["file"], "src/app.py")
         self.assertEqual(archaeology["hot_files"][0]["changes"], 2)
+        self.assertEqual(archaeology["tag_count"], 1)
+        self.assertEqual(archaeology["tags"][0]["name"], "v1.0")
+        self.assertEqual(archaeology["tags"][0]["commits"], 3)
+        self.assertIn("v1.0", archaeology["commits"][0]["tags"])
+
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        commit = topics.git_commit(project, head)
+        self.assertEqual(commit["files"][0]["path"], "src/main.py")
+        self.assertEqual(commit["files"][0]["old_path"], "src/app.py")
+        self.assertEqual(commit["files"][0]["status"], "renamed")
+        diff = topics.git_file_diff(project, head, "src/main.py")
+        self.assertEqual(diff["status"], "renamed")
+        self.assertEqual(diff["old_path"], "src/app.py")
+        self.assertTrue(diff["rows"])
 
         history = topics.git_file_history(project, "src/main.py", explain=True)
         self.assertEqual(history["total_commits"], 3)

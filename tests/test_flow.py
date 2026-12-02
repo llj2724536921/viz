@@ -100,6 +100,27 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(len(persisted), 3)
         self.assertEqual({route["handler_node_id"] for route in persisted}, {"items-id", "user-id"})
 
+    def test_project_mindmap_is_structure_tree_with_symbol_relations(self):
+        con = sqlite3.connect(self.db_path)
+        try:
+            con.execute("INSERT INTO edges(source,target,kind) VALUES('items-id','user-id','calls')")
+            con.commit()
+        finally:
+            con.close()
+        result = flow.build_project_mindmap(self.project, max_nodes=50, module_depth=3)
+        self.assertTrue(result["nodes"])
+        self.assertEqual(result["stats"]["routes"], 0)
+        edge_kinds = {edge["kind"] for edge in result["edges"]}
+        self.assertIn("contains", edge_kinds)
+        self.assertIn("calls", edge_kinds)
+        self.assertNotIn("route_of", edge_kinds)
+        kinds = {node["kind"] for node in result["nodes"]}
+        self.assertIn("project", kinds)
+        self.assertIn("module", kinds)
+        self.assertIn("file", kinds)
+        self.assertIn("function", kinds)
+        self.assertFalse(any(node["kind"] == "route" for node in result["nodes"]))
+
     def test_project_flow_groups_routes_under_modules_and_handlers(self):
         flow.rebuild_routes("test", self.project)
         result = flow.build_project_flow(self.project, route_depth=0, include_callees=False)

@@ -5,10 +5,11 @@ import json
 import os
 import re
 import sqlite3
+import textwrap
 import urllib.parse
 from pathlib import Path
 
-import graph
+import inventory
 import store
 
 HTTP_METHODS = ("get", "post", "put", "delete", "patch", "head", "options")
@@ -35,6 +36,16 @@ def _iter_py_files(db_path):
         return sorted({row["file_path"] for row in rows if str(row["file_path"]).lower().endswith(".py")})
     finally:
         con.close()
+
+
+def _path_handler_names(path):
+    """从路由路径推断可能的方法名，如 /dict-data/delete-list -> deleteList。"""
+    segments = [part for part in re.split(r"[^A-Za-z0-9_]+", path or "") if part]
+    names = []
+    for start in range(max(0, len(segments) - 3), len(segments)):
+        parts = segments[start:]
+        names.append(parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:]))
+    return list(dict.fromkeys(names))
 
 
 def _routes_from_graph(db_path):
@@ -65,6 +76,24 @@ def _routes_from_graph(db_path):
                 if handler:
                     routes[-1]["handler_node_id"] = handler["id"]
                     routes[-1]["handler_name"] = handler["name"]
+            if not routes[-1]["handler_node_id"] and row["file_path"]:
+                # 兜底一：路径末段常与处理方法同名（如 /dict-data/create -> create）
+                for name in _path_handler_names(path):
+                    hit = con.execute(
+                        "SELECT id,name FROM nodes WHERE file_path=? AND name=? "
+                        "AND kind IN ('method','function') LIMIT 1",
+                        (row["file_path"], name),
+                    ).fetchone()
+                    if hit:
+                        routes[-1]["handler_node_id"] = hit["id"]
+                        routes[-1]["handler_name"] = hit["name"]
+                        break
+            if not routes[-1]["handler_node_id"] and row["start_line"]:
+                # 兜底二：路由节点通常落在处理方法内部，按行号找回宿主方法/函数
+                enclosing = _node_near(con, row["file_path"] or "", row["start_line"])
+                if enclosing:
+                    routes[-1]["handler_node_id"] = enclosing["id"]
+                    routes[-1]["handler_name"] = enclosing["name"]
         return routes
     finally:
         con.close()
@@ -94,6 +123,23 @@ def _node_at(con, file_path, line):
         (file_path, line, line),
     ).fetchone()
     return dict(row) if row else None
+
+
+def _node_near(con, file_path, line, max_gap=40):
+    """先按行号找宿主方法；Java 注解常位于方法签名上方，故再找紧邻其后的方法。"""
+    node = _node_at(con, file_path, line)
+    if node or not file_path:
+        return node
+    start = max(1, int(line or 0))
+    row = con.execute(
+        "SELECT id, kind, name, file_path, start_line, end_line, language, signature "
+        "FROM nodes WHERE file_path=? AND kind IN ('function','method') AND start_line>=? "
+        "ORDER BY start_line LIMIT 1",
+        (file_path, start),
+    ).fetchone()
+    if row and (row["start_line"] - start) <= max_gap:
+        return dict(row)
+    return None
 
 
 def _def_line_after(lines, start_idx, limit=6):
@@ -200,13 +246,21 @@ def _resolve_handler_nodes(root, db_path, routes):
     con = _connect(db_path)
     try:
         for route in routes:
-            if route.get("handler_node_id") or not route.get("handler_name"):
+            if route.get("handler_node_id"):
                 continue
-            row = con.execute(
-                "SELECT id FROM nodes WHERE file_path=? AND name=? "
-                "AND kind IN ('function','method') ORDER BY ABS(start_line-?) LIMIT 1",
-                (route["file_path"], route["handler_name"], route["line"]),
-            ).fetchone()
+            row = None
+            if route.get("handler_name"):
+                row = con.execute(
+                    "SELECT id FROM nodes WHERE file_path=? AND name=? "
+                    "AND kind IN ('function','method') ORDER BY ABS(start_line-?) LIMIT 1",
+                    (route["file_path"], route["handler_name"], route["line"]),
+                ).fetchone()
+            if not row and route.get("line"):
+                enclosing = _node_near(con, route.get("file_path") or "", route.get("line"))
+                if enclosing:
+                    route["handler_node_id"] = enclosing["id"]
+                    route["handler_name"] = enclosing["name"]
+                    continue
             if row:
                 route["handler_node_id"] = row["id"]
         return routes
@@ -375,12 +429,16 @@ def recognize_routes(root: str, db_path: str):
 def ensure_tables(pid):
     con = store.open_sidecar(pid)
     try:
+        con.execute("PRAGMA busy_timeout=8000")
         con.execute(
             "CREATE TABLE IF NOT EXISTS routes("
             "id TEXT PRIMARY KEY, method TEXT, path TEXT, handler_node_id TEXT, "
-            "prefix TEXT, file_path TEXT, line INTEGER, view_class TEXT)"
+            "handler_name TEXT, prefix TEXT, file_path TEXT, line INTEGER, view_class TEXT)"
         )
-        con.execute("PRAGMA busy_timeout=8000")
+        # 旧版本侧库没有 handler_name，补列后旧路由也能显示处理函数名。
+        columns = {row[1] for row in con.execute("PRAGMA table_info(routes)")}
+        if "handler_name" not in columns:
+            con.execute("ALTER TABLE routes ADD COLUMN handler_name TEXT")
         con.commit()
     finally:
         con.close()
@@ -394,8 +452,9 @@ def rebuild_routes(pid, project, on_progress=None):
     try:
         con.execute("DELETE FROM routes")
         con.executemany(
-            "INSERT OR REPLACE INTO routes(id,method,path,handler_node_id,prefix,file_path,line,view_class) "
-            "VALUES(:id,:method,:path,:handler_node_id,:prefix,:file_path,:line,:view_class)",
+            "INSERT OR REPLACE INTO routes("
+            "id,method,path,handler_node_id,handler_name,prefix,file_path,line,view_class) "
+            "VALUES(:id,:method,:path,:handler_node_id,:handler_name,:prefix,:file_path,:line,:view_class)",
             routes,
         )
         con.commit()
@@ -410,9 +469,48 @@ def _load_route_rows(pid):
     ensure_tables(pid)
     con = store.open_sidecar(pid, read_only=True)
     try:
-        return [dict(row) for row in con.execute("SELECT * FROM routes ORDER BY path,method")]
+        rows = [dict(row) for row in con.execute("SELECT * FROM routes ORDER BY path,method")]
     finally:
         con.close()
+    # 兼容旧侧库：handler_name 缺失时直接从 codegraph 补名，避免所有节点都叫 handler。
+    missing = [row for row in rows if not row.get("handler_name")]
+    if missing:
+        project = store.get_project(pid)
+        if project and store.has_codegraph(project["root"]):
+            con = _connect(project["db"])
+            try:
+                ids = [row.get("handler_node_id") for row in missing if row.get("handler_node_id")]
+                info = _nodes_info(con, ids)
+                for row in missing:
+                    hit = info.get(row.get("handler_node_id") or "")
+                    if not hit and row.get("file_path") and row.get("line"):
+                        hit = _node_near(con, row["file_path"], row["line"])
+                    if hit:
+                        row["handler_node_id"] = hit.get("id") or row.get("handler_node_id") or ""
+                        row["handler_name"] = hit.get("name") or ""
+            finally:
+                con.close()
+    # 列表页需要轻量说明与入参提示；完整参数规格由 route-info 按需加载。
+    project = store.get_project(pid)
+    if project and store.has_codegraph(project["root"]):
+        con = _connect(project["db"])
+        try:
+            ids = [row.get("handler_node_id") for row in rows if row.get("handler_node_id")]
+            briefs = _handler_briefs(con, ids)
+        finally:
+            con.close()
+        for row in rows:
+            hit = briefs.get(row.get("handler_node_id") or "")
+            if not hit:
+                row.setdefault("description", "")
+                row.setdefault("params_hint", "")
+                row.setdefault("param_count", 0)
+                continue
+            params = _signature_params(hit.get("signature"))
+            row["description"] = _doc_first_line(hit.get("docstring"))
+            row["params_hint"] = "、".join(params[:6])
+            row["param_count"] = len(params)
+    return rows
 
 
 def _stale_routes(pid, routes):
@@ -514,6 +612,62 @@ def _nodes_info(con, ids):
         f"SELECT id,kind,name,file_path,start_line,end_line,language FROM nodes WHERE id IN ({ph})",
         list(ids),
     )}
+
+
+def _handler_briefs(con, ids):
+    if not ids:
+        return {}
+    ph = ",".join("?" * len(ids))
+    try:
+        rows = con.execute(
+            f"SELECT id,docstring,signature FROM nodes WHERE id IN ({ph})",
+            list(ids),
+        )
+    except sqlite3.Error:
+        return {}
+    return {row["id"]: dict(row) for row in rows}
+
+
+def _signature_params(signature):
+    text = str(signature or "").strip()
+    opening = text.find("(")
+    if opening < 0:
+        return []
+    depth, closing = 0, -1
+    for index in range(opening, len(text)):
+        char = text[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                closing = index
+                break
+    if closing < 0:
+        return []
+    params = []
+    for raw in _split_top_level(text[opening + 1:closing]):
+        part = raw.strip().lstrip("*")
+        if not part:
+            continue
+        if "=" in part:
+            part = part.split("=", 1)[0].strip()
+        if ":" in part:
+            part = part.split(":", 1)[0].strip()
+        tokens = re.findall(r"[A-Za-z_$][\w$]*", part)
+        name = tokens[-1] if tokens else ""
+        if name and name not in {"self", "cls"}:
+            params.append(name)
+    return params[:12]
+
+
+def _doc_first_line(value):
+    text = str(value or "").strip()
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            return line[:160]
+    return ""
 
 
 def _calls_edges(con, ids):
@@ -1269,10 +1423,7 @@ def _guess_type(name, var_defaults, src):
 
 def _python_response(source):
     examples = []
-    try:
-        module = ast.parse(source)
-    except SyntaxError:
-        module = None
+    module = _python_module(source)
     if module:
         for node in ast.walk(module):
             if not isinstance(node, ast.Return) or node.value is None:
@@ -1317,6 +1468,590 @@ def _python_response(source):
     if examples:
         return examples[0]
     return {"status": 200, "example": {}, "fields": []}
+
+
+# ---------------- FastAPI / 类型注解路由参数 ----------------
+
+_PY_SCALAR_KINDS = {
+    "int": "number", "float": "number", "Decimal": "number",
+    "bool": "boolean", "str": "string", "date": "string", "datetime": "string",
+    "UUID": "string", "Any": "object",
+}
+_PY_MARKERS = {"Query", "Path", "Body", "File", "Form", "Header", "Cookie", "Depends"}
+
+
+def _ast_text(node):
+    if node is None:
+        return ""
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return ""
+
+
+def _python_module(source):
+    try:
+        return ast.parse(source)
+    except SyntaxError:
+        try:
+            return ast.parse(textwrap.dedent(source))
+        except SyntaxError:
+            return None
+
+
+def _call_func_name(node):
+    if not isinstance(node, ast.Call):
+        return ""
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def _python_marker(node):
+    if isinstance(node, ast.Call):
+        name = _call_func_name(node)
+        if name in _PY_MARKERS:
+            return name, node
+    if isinstance(node, ast.Subscript) and _ast_text(node.value).endswith("Annotated"):
+        inner = node.slice
+        elts = inner.elts if isinstance(inner, ast.Tuple) else [inner]
+        for elt in elts[1:]:
+            if isinstance(elt, ast.Call) and _call_func_name(elt) in _PY_MARKERS:
+                return _call_func_name(elt), elt
+    return "", None
+
+
+def _python_options(call):
+    options = {}
+    if not isinstance(call, ast.Call):
+        return options
+    for keyword in call.keywords:
+        if not keyword.arg:
+            continue
+        try:
+            options[keyword.arg] = ast.literal_eval(keyword.value)
+        except (ValueError, SyntaxError, TypeError):
+            options[keyword.arg] = _ast_text(keyword.value)
+    return options
+
+
+def _python_param_default(default_node, call_node):
+    if isinstance(call_node, ast.Call):
+        if call_node.args:
+            first = call_node.args[0]
+            if isinstance(first, ast.Constant) and first.value is Ellipsis:
+                return True, None
+            try:
+                return False, ast.literal_eval(first)
+            except (ValueError, SyntaxError, TypeError):
+                return False, _ast_text(first)
+        options = _python_options(call_node)
+        if "default" in options:
+            value = options["default"]
+            return (True, None) if value is Ellipsis else (False, value)
+        if isinstance(options.get("required"), bool):
+            return options["required"], None
+        return True, None
+    if default_node is None:
+        return True, None
+    if isinstance(default_node, ast.Constant):
+        if default_node.value is Ellipsis:
+            return True, None
+        return False, default_node.value
+    try:
+        return False, ast.literal_eval(default_node)
+    except (ValueError, SyntaxError, TypeError):
+        return False, _ast_text(default_node)
+
+
+def _python_annotation_type(node):
+    """返回 (注解文本, 模型基名, kind)。"""
+    if node is None:
+        return "", "", "string"
+    text = _ast_text(node)
+    if isinstance(node, ast.Subscript):
+        head = _ast_text(node.value).rsplit(".", 1)[-1]
+        inner = node.slice
+        args = inner.elts if isinstance(inner, ast.Tuple) else [inner]
+        if head in {"Optional", "Annotated", "Union"} and args:
+            return _python_annotation_type(args[0])
+        if head in {"list", "List", "Sequence", "set", "Set", "tuple", "Tuple"} and args:
+            item_text, item_base, _ = _python_annotation_type(args[0])
+            return text, item_base or item_text, "array"
+        if head in {"dict", "Dict", "Mapping"}:
+            return text, "", "object"
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        left_side = _ast_text(node.left)
+        right_side = _ast_text(node.right)
+        if right_side in {"None", "NoneType"}:
+            return _python_annotation_type(node.left)
+        if left_side in {"None", "NoneType"}:
+            return _python_annotation_type(node.right)
+    if isinstance(node, ast.Name):
+        name = node.id
+        if name in {"None", "NoneType"}:
+            return text, "", "void"
+        if name in _PY_SCALAR_KINDS:
+            return text, "", _PY_SCALAR_KINDS[name]
+        if name == "UploadFile":
+            return text, "", "file"
+        if name in {"dict", "Dict"}:
+            return text, "", "object"
+        if name in {"list", "List"}:
+            return text, "", "array"
+        return text, name, "object"
+    if isinstance(node, ast.Attribute):
+        name = node.attr
+        if name == "UploadFile":
+            return text, "", "file"
+        if name in {"date", "datetime", "UUID", "Decimal"}:
+            return text, "", _PY_SCALAR_KINDS.get(name, "string")
+        return text, name, "object"
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value, node.value.rsplit(".", 1)[-1], "object"
+    return text, "", "object"
+
+
+def _python_function(source):
+    module = _python_module(source)
+    if not module:
+        return None
+    for node in ast.walk(module):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return node
+    return None
+
+
+def _python_model_fields(project, model_name, prefer_path=""):
+    simple = str(model_name or "").rsplit(".", 1)[-1].strip()
+    if not simple:
+        return []
+    con = _connect(project["db"])
+    try:
+        classes = _class_index(con, simple, prefer_path)
+        if not classes:
+            return []
+        row = classes[0]
+        file_path = row.get("file_path") or ""
+        start = int(row.get("start_line") or 1)
+        end = int(row.get("end_line") or start)
+    finally:
+        con.close()
+    lines = _read_lines(project["root"], file_path)
+    if not lines:
+        return []
+    if end - start < 3:
+        end = min(len(lines), start + 200)
+    module = _python_module("\n".join(lines[start - 1:end]))
+    if not module:
+        return []
+    cls = next((node for node in ast.walk(module) if isinstance(node, ast.ClassDef)), None)
+    if not cls:
+        return []
+    fields = []
+    for stmt in cls.body:
+        if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+            continue
+        name = stmt.target.id
+        if name.startswith("_"):
+            continue
+        ann_text, _, kind = _python_annotation_type(stmt.annotation)
+        api_name = name
+        value = stmt.value
+        if isinstance(value, ast.Call) and _call_func_name(value) == "Field":
+            required, default_value = _python_param_default(None, value)
+            api_name = _python_options(value).get("alias") or name
+        else:
+            required, default_value = _python_param_default(value, None)
+        fields.append({
+            "name": name, "api_name": api_name,
+            "type": ann_text or kind, "kind": kind,
+            "required": required,
+            "default": default_value if default_value is not None else "",
+            "example": _example_of(kind, name),
+        })
+    return fields
+
+
+def _python_fields_example(fields):
+    example = {}
+    for field in fields or []:
+        key = field.get("api_name") or field.get("name")
+        if field.get("fields"):
+            example[key] = _python_fields_example(field["fields"])
+        else:
+            example[key] = field.get("example")
+    return example
+
+
+def _python_response_from_func(project, func, route):
+    node = func.returns
+    if node is None:
+        for decorator in func.decorator_list:
+            if not isinstance(decorator, ast.Call):
+                continue
+            for keyword in decorator.keywords:
+                if keyword.arg in {"response_model", "response_class"}:
+                    node = keyword.value
+                    break
+            if node is not None:
+                break
+    if node is None:
+        return None
+    text, base, kind = _python_annotation_type(node)
+    fields, model = [], ""
+    if kind == "object" and base and base not in {"dict", "Dict", "Any", "object"}:
+        model = base
+        fields = _python_model_fields(project, base, route.get("file_path"))
+    elif kind == "array" and base:
+        model = base
+        item_fields = _python_model_fields(project, base, route.get("file_path"))
+        fields = [{
+            "name": "items", "api_name": "items", "type": base, "kind": "object",
+            "required": True, "default": "", "example": _python_fields_example(item_fields),
+            "fields": item_fields,
+        }]
+    example = (_python_fields_example(fields) if fields
+               else _example_of(kind, "response") if kind != "object" else {})
+    return {
+        "type": "json" if kind != "void" else "unknown",
+        "wrapper": "", "data_type": text or kind, "is_map": False,
+        "fields": fields, "format": "json" if kind != "void" else "empty",
+        "success": {"status": 200, "example": example}, "errors": [],
+        "model": model,
+    }
+
+
+def _python_signature_spec(project, source, route):
+    """解析 FastAPI 风格的类型注解参数；返回 (request, response) 或 None。"""
+    func = _python_function(source)
+    if not func:
+        return None
+    path = route.get("path", "")
+    path_names = set(re.findall(r"\{([A-Za-z_]\w*)(?::[^}]+)?\}", path or ""))
+    request = {"headers": [], "path_params": [], "query": [], "form": [],
+               "body": None, "content_type": ""}
+    body_params, body_model, body_kind = [], "", ""
+    saw_typed = False
+    positional = list(func.args.posonlyargs) + list(func.args.args)
+    defaults = [None] * (len(positional) - len(func.args.defaults)) + list(func.args.defaults)
+    pairs = list(zip(positional, defaults))
+    pairs.extend(zip(func.args.kwonlyargs, func.args.kw_defaults))
+    for arg, default in pairs:
+        if arg.arg in {"self", "cls"}:
+            continue
+        annotation_text, base, kind = _python_annotation_type(arg.annotation)
+        if base in {"Request", "Response", "BackgroundTasks", "HTTPRequest", "WebSocket"}:
+            continue
+        if annotation_text:
+            saw_typed = True
+        marker, marker_call = _python_marker(default)
+        if not marker:
+            marker, marker_call = _python_marker(arg.annotation)
+        if marker == "Depends" or "Depends(" in _ast_text(default):
+            continue
+        if marker:
+            saw_typed = True
+        if isinstance(default, ast.Call) and _call_func_name(default) in _PY_MARKERS:
+            required, default_value = _python_param_default(None, default)
+        elif default is not None:
+            required, default_value = _python_param_default(default, None)
+        elif marker_call is not None:
+            required, default_value = _python_param_default(None, marker_call)
+        else:
+            required, default_value = True, None
+        options = _python_options(marker_call)
+        item = {
+            "name": arg.arg, "api_name": options.get("alias") or arg.arg,
+            "type": annotation_text or kind, "kind": kind,
+            "required": required,
+            "default": default_value if default_value is not None else "",
+            "example": _example_of(kind, arg.arg),
+        }
+        if arg.arg in path_names or marker == "Path":
+            request["path_params"].append({**item, "required": True})
+        elif marker == "Header":
+            request["headers"].append({**item, "in": "header"})
+        elif marker == "Cookie":
+            request["headers"].append({**item, "in": "cookie"})
+        elif (marker in {"Form", "File"} or kind == "file"
+              or "UploadFile" in annotation_text):
+            if marker == "File" or kind == "file" or "UploadFile" in annotation_text:
+                item["kind"] = "file"
+                item["example"] = "<file>"
+            request["form"].append(item)
+        elif marker == "Body":
+            body_params.append(item)
+            body_model, body_kind = base, kind
+        elif marker == "Query":
+            request["query"].append(item)
+        elif kind == "array":
+            if base and base.rsplit(".", 1)[-1] not in _PY_SCALAR_KINDS:
+                body_params.append(item)
+                body_model, body_kind = base, "array"
+            else:
+                request["query"].append(item)
+        elif kind in {"number", "boolean", "string"}:
+            request["query"].append(item)
+        elif kind == "object" and (base or annotation_text):
+            body_params.append(item)
+            body_model, body_kind = base, kind
+    if body_params:
+        if len(body_params) == 1 and body_model:
+            model_fields = _python_model_fields(project, body_model, route.get("file_path"))
+            request["body"] = {
+                "type": "array" if body_kind == "array" else "object",
+                "model": body_model, "fields": model_fields,
+                "required": body_params[0]["required"],
+                "example": _python_fields_example(model_fields),
+            }
+        else:
+            request["body"] = {
+                "type": "object", "fields": body_params,
+                "required": True, "example": _python_fields_example(body_params),
+            }
+        request["content_type"] = "application/json"
+    elif request["form"]:
+        request["content_type"] = (
+            "multipart/form-data"
+            if any(item.get("kind") == "file" for item in request["form"])
+            else "application/x-www-form-urlencoded"
+        )
+    for match in re.finditer(r"\{([A-Za-z_]\w*)(?::[^}]+)?\}", path or ""):
+        name = match.group(1)
+        if not any(entry["api_name"] == name for entry in request["path_params"]):
+            request["path_params"].append({
+                "name": name, "api_name": name, "type": "string", "kind": "string",
+                "required": True, "default": "",
+                "example": "1" if name.lower().endswith("id") else "example",
+            })
+    if not saw_typed and not any(request[key] for key in
+                                 ("path_params", "query", "form", "headers", "body")):
+        return None
+    return request, _python_response_from_func(project, func, route)
+
+
+def _python_value_kind(value):
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, (list, tuple, set)):
+        return "array"
+    return "string"
+
+
+def _python_ast_kind(node):
+    if isinstance(node, ast.Constant):
+        return _python_value_kind(node.value)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return "array"
+    if isinstance(node, ast.Dict):
+        return "object"
+    if isinstance(node, ast.Name) and node.id in {"True", "False"}:
+        return "boolean"
+    return "string"
+
+
+def _python_ast_example(node, kind):
+    try:
+        value = ast.literal_eval(node)
+        if isinstance(value, dict):
+            return {}
+        return value
+    except (ValueError, SyntaxError, TypeError):
+        return _example_of(kind, "value")
+
+
+def _python_starlette_params(source):
+    """解析 Starlette/FastAPI 的 request.form()/query_params/json/headers/files 读取。"""
+    result = {"query": [], "form": [], "headers": [], "body": None}
+    seen = set()
+
+    def add(bucket, name, default=None, kind=None, type_text=None, required=False):
+        key = (bucket, name)
+        if key in seen:
+            return
+        seen.add(key)
+        kind = kind or _python_value_kind(default)
+        item = {
+            "name": name, "api_name": name,
+            "type": type_text or kind, "kind": kind,
+            "where": bucket, "required": required,
+            "default": default if default is not None else "",
+            "example": _example_of(kind, name),
+        }
+        if bucket == "headers":
+            item["in"] = "header"
+        result[bucket].append(item)
+
+    def literal(expr):
+        try:
+            return ast.literal_eval(expr.strip())
+        except (ValueError, SyntaxError, TypeError):
+            return None
+
+    def add_var_access(var, bucket, kind=None, type_text=None):
+        for match in re.finditer(
+            rf"\b{re.escape(var)}\.get\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*([^)\n]+))?", source
+        ):
+            add(bucket, match.group(1), literal(match.group(2)) if match.group(2) else None,
+                kind=kind, type_text=type_text)
+        for match in re.finditer(rf"\b{re.escape(var)}\[\s*['\"]([^'\"]+)['\"]\s*\]", source):
+            add(bucket, match.group(1), kind=kind, type_text=type_text)
+
+    form_vars = re.findall(r"(\w+)\s*=\s*(?:await\s+)?request\.form\(\s*\)", source)
+    form_vars += re.findall(r"(\w+)\s*=\s*request\.form\b(?!\s*\()", source)
+    for var in dict.fromkeys(form_vars):
+        add_var_access(var, "form")
+    for match in re.finditer(
+        r"request\.form\(\)\.get\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*([^)\n]+))?", source
+    ):
+        add("form", match.group(1), literal(match.group(2)) if match.group(2) else None)
+    file_vars = re.findall(r"(\w+)\s*=\s*request\.files(?:\s*or\s*\{\})?", source)
+    for var in dict.fromkeys(file_vars):
+        add_var_access(var, "form", kind="file", type_text="file")
+    for match in re.finditer(r"request\.files(?:\.get\(\s*['\"]([^'\"]+)['\"])?", source):
+        if match.group(1):
+            add("form", match.group(1), kind="file", type_text="file")
+    for match in re.finditer(r"request\.files\[\s*['\"]([^'\"]+)['\"]\s*\]", source):
+        add("form", match.group(1), kind="file", type_text="file")
+    for match in re.finditer(
+        r"request\.query_params\.get\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*([^)\n]+))?", source
+    ):
+        add("query", match.group(1), literal(match.group(2)) if match.group(2) else None)
+    query_vars = re.findall(r"(\w+)\s*=\s*request\.query_params(?:\s*or\s*\{\})?", source)
+    query_vars += re.findall(r"(\w+)\s*=\s*request\.args(?:\s*or\s*\{\})?", source)
+    for var in dict.fromkeys(query_vars):
+        add_var_access(var, "query")
+    for match in re.finditer(r"request\.query_params\[\s*['\"]([^'\"]+)['\"]\s*\]", source):
+        add("query", match.group(1))
+    for match in re.finditer(r"request\.args\[\s*['\"]([^'\"]+)['\"]\s*\]", source):
+        add("query", match.group(1))
+    # Django: request.GET / request.POST
+    for match in re.finditer(
+        r"request\.GET\.get\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*([^)\n]+))?", source
+    ):
+        add("query", match.group(1), literal(match.group(2)) if match.group(2) else None)
+    for match in re.finditer(r"request\.GET\[\s*['\"]([^'\"]+)['\"]\s*\]", source):
+        add("query", match.group(1))
+    for match in re.finditer(
+        r"request\.POST\.get\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*([^)\n]+))?", source
+    ):
+        add("form", match.group(1), literal(match.group(2)) if match.group(2) else None)
+    for match in re.finditer(r"request\.POST\[\s*['\"]([^'\"]+)['\"]\s*\]", source):
+        add("form", match.group(1))
+    for match in re.finditer(r"request\.headers\.get\(\s*['\"]([^'\"]+)['\"]", source):
+        add("headers", match.group(1), type_text="string")
+    if re.search(r"request\.json(?:\(\))?", source):
+        fields = []
+        for match in re.finditer(r"request\.json(?:\(\))?\.get\(\s*['\"]([^'\"]+)['\"]", source):
+            name = match.group(1)
+            fields.append({"name": name, "api_name": name, "type": "string", "kind": "string",
+                           "required": False, "default": "", "example": "example"})
+        json_vars = re.findall(r"(\w+)\s*=\s*(?:await\s+)?request\.json\(\)", source)
+        json_vars += re.findall(r"(\w+)\s*=\s*request\.json\b(?!\s*\()", source)
+        for var in dict.fromkeys(json_vars):
+            for match in re.finditer(
+                rf"\b{re.escape(var)}\.get\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*([^)\n]+))?", source
+            ):
+                default = literal(match.group(2)) if match.group(2) else None
+                kind = _python_value_kind(default)
+                fields.append({"name": match.group(1), "api_name": match.group(1),
+                               "type": kind, "kind": kind, "required": False,
+                               "default": default if default is not None else "",
+                               "example": _example_of(kind, match.group(1))})
+            for match in re.finditer(rf"\b{re.escape(var)}\[\s*['\"]([^'\"]+)['\"]\s*\]", source):
+                fields.append({"name": match.group(1), "api_name": match.group(1),
+                               "type": "string", "kind": "string", "required": False,
+                               "default": "", "example": "example"})
+        seen_fields, unique = set(), []
+        for field in fields:
+            if field["api_name"] not in seen_fields:
+                seen_fields.add(field["api_name"])
+                unique.append(field)
+        result["body"] = {"type": "object", "fields": unique,
+                          "example": _python_fields_example(unique), "required": True}
+    # 源码 docstring 里常见的 FormData 清单（如：name, folderName, files (JSON), file0...）
+    for line in source.splitlines():
+        match = re.search(r"FormData\s*:\s*(.+)", line, re.I)
+        if not match:
+            continue
+        for part in re.split(r"[,，]", match.group(1)):
+            token = part.strip().rstrip(".")
+            if not token or token in {"...", "…"}:
+                continue
+            name = re.split(r"[\s(（:：]", token)[0]
+            if not re.fullmatch(r"[A-Za-z_]\w*", name):
+                continue
+            lowered = token.lower()
+            if "json" in lowered:
+                add("form", name, kind="array", type_text="JSON")
+            elif "file" in lowered:
+                add("form", name, kind="file", type_text="file")
+            else:
+                add("form", name)
+    return result
+
+
+def _merge_route_params(request, extra):
+    for bucket in ("query", "form", "headers"):
+        target = request.setdefault(bucket, [])
+        for item in extra.get(bucket) or []:
+            if not any(existing.get("api_name") == item.get("api_name") for existing in target):
+                target.append(item)
+    body = request.get("body")
+    if extra.get("body") and (not body or not body.get("fields")):
+        request["body"] = extra["body"]
+        request["content_type"] = "application/json"
+    if request.get("form") and not request.get("content_type"):
+        request["content_type"] = (
+            "multipart/form-data"
+            if any(item.get("kind") == "file" for item in request["form"])
+            else "application/x-www-form-urlencoded"
+        )
+
+
+def _python_success_response(source):
+    """识别 return success_response(data={...}) 这类统一响应包装。"""
+    module = _python_module(source)
+    if not module:
+        return None
+    for node in ast.walk(module):
+        if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Call):
+            continue
+        if _call_func_name(node.value) not in {"success_response", "success", "ok_response"}:
+            continue
+        fields = []
+        for keyword in node.value.keywords:
+            if keyword.arg != "data":
+                continue
+            if isinstance(keyword.value, ast.Dict):
+                for key, value in zip(keyword.value.keys, keyword.value.values):
+                    try:
+                        name = str(ast.literal_eval(key))
+                    except (ValueError, SyntaxError, TypeError):
+                        continue
+                    kind = _python_ast_kind(value)
+                    fields.append({
+                        "name": name, "api_name": name,
+                        "type": _ast_text(value) or kind, "kind": kind,
+                        "required": True, "default": "",
+                        "example": _python_ast_example(value, kind),
+                    })
+            break
+        return {
+            "type": "json", "wrapper": "", "data_type": "object", "is_map": False,
+            "fields": fields, "format": "json",
+            "success": {"status": 200, "example": _python_fields_example(fields)},
+            "errors": [], "model": "",
+        }
+    return None
 
 
 def _java_route_spec(pid, project, route, node):
@@ -1435,36 +2170,98 @@ def _python_route_spec(pid, project, route, node, source):
         local_name = variables.get(name)
         if local_name and re.search(rf"if\s+not\s+{re.escape(local_name)}\b", source):
             item["required"] = True
-    body = None
+    flask_body = None
     if re.search(r"request\.(?:get_json|json)\b", source):
-        body = {"type": "object", "fields": [], "example": {}}
-    response_value = _python_response(source)
-    response = {
-        "type": "json" if body or "jsonify" in source else "unknown",
-        "wrapper": "", "data_type": "json" if "jsonify" in source else "unknown",
-        "is_map": False, "fields": [], "format": "json",
-        "success": {"status": response_value["status"], "example": response_value["example"]},
-        "errors": [],
-    }
-    response["fields"] = response_value["fields"]
+        flask_body = {"type": "object", "fields": [], "example": {}}
+    flask_query = [item for item in params.values() if item["where"] == "query"]
+    flask_form = [item for item in params.values() if item["where"] == "form"]
+    starlette = _python_starlette_params(source)
+
+    signature = _python_signature_spec(project, source, route)
+    if signature:
+        request, signature_response = signature
+        # 合并非类型注解的 Flask / Starlette 读取，避免漏参数。
+        for name, item in params.items():
+            bucket = request["query"] if item["where"] == "query" else request["form"]
+            if not any(entry.get("api_name") == name or entry.get("name") == name
+                       for entry in bucket):
+                bucket.append(item)
+        _merge_route_params(request, starlette)
+        if flask_body and not request["body"]:
+            request["body"] = flask_body
+            request["content_type"] = "application/json"
+        response = signature_response
+        if not response:
+            response = _python_success_response(source)
+        if not response:
+            response_value = _python_response(source)
+            response = {
+                "type": "json" if request["body"] or "jsonify" in source else "unknown",
+                "wrapper": "", "data_type": "json" if "jsonify" in source else "unknown",
+                "is_map": False, "fields": response_value["fields"], "format": "json",
+                "success": {"status": response_value["status"],
+                            "example": response_value["example"]},
+                "errors": [],
+            }
+    else:
+        request = {
+            "headers": [], "path_params": path_params,
+            "query": flask_query, "form": flask_form, "body": flask_body,
+            "content_type": "application/json" if flask_body else "",
+        }
+        _merge_route_params(request, starlette)
+        response = _python_success_response(source)
+        if not response:
+            response_value = _python_response(source)
+            response = {
+                "type": "json" if flask_body or "jsonify" in source else "unknown",
+                "wrapper": "", "data_type": "json" if "jsonify" in source else "unknown",
+                "is_map": False, "fields": response_value["fields"], "format": "json",
+                "success": {"status": response_value["status"],
+                            "example": response_value["example"]},
+                "errors": [],
+            }
+    # Flask 的 <int:id> 与 Starlette 的 {id:int} 两种路径参数都补齐。
+    for match in re.finditer(r"<(?:(?:[^:>]+):)?([A-Za-z_]\w*)>", route.get("path", "")):
+        name = match.group(1)
+        if not any(entry.get("api_name") == name for entry in request["path_params"]):
+            request["path_params"].append({
+                "name": name, "api_name": name, "type": "string", "kind": "string",
+                "required": True, "default": "",
+                "example": "1" if name.lower().endswith("id") else "example",
+            })
+    if response.get("type") == "unknown":
+        if re.search(r"\b(?:FileResponse|StreamingResponse)\(", source):
+            response = {
+                "type": "file", "wrapper": "", "data_type": "binary", "is_map": False,
+                "fields": [], "format": "binary",
+                "success": {"status": 200, "example": None}, "errors": [],
+            }
+        elif method == "OPTIONS" or re.search(r"status_code\s*=\s*204", source):
+            response = {
+                "type": "empty", "wrapper": "", "data_type": "none", "is_map": False,
+                "fields": [], "format": "empty",
+                "success": {"status": 204, "example": None}, "errors": [],
+            }
+        elif re.search(r"\bresponse\.json\(", source) or re.search(
+            r"\bApiResult\.(?:success|failure)\(", source
+        ):
+            response = {
+                "type": "json", "wrapper": "", "data_type": "json", "is_map": False,
+                "fields": [], "format": "json",
+                "success": {"status": 200, "example": None}, "errors": [],
+            }
     warnings = []
     if response["type"] == "unknown":
         warnings.append("未能从静态源码推断响应结构")
-    if body and not body["fields"]:
-        warnings.append("已识别 JSON 请求体，但未能静态推断其字段")
+    if request["body"] and not request["body"].get("fields"):
+        warnings.append("已识别请求体，但未能静态推断其字段")
     return {
         "method": method, "path": route.get("path", ""),
         "handler": node.get("name", route.get("handler_name", "")),
         "file_path": node.get("file_path", route.get("file_path", "")),
         "line": node.get("start_line", route.get("line", 0)),
-        "signature": node.get("signature", ""), "request": {
-            "headers": [], "path_params": path_params,
-            "query": [item for item in params.values() if item["where"] == "query"],
-            "form": [item for item in params.values() if item["where"] == "form"],
-            "body": body, "content_type": "application/json" if body else (
-                "application/x-www-form-urlencoded" if any(item["where"] == "form" for item in params.values()) else ""
-            ),
-        },
+        "signature": node.get("signature", ""), "request": request,
         "response": response, "response_fields": response["fields"],
         "validations": validations, "source": "static-python",
         "description": node.get("docstring", ""), "samples": [],
@@ -1653,20 +2450,109 @@ def _module_key(file_path, depth=3):
     return "/".join(directories[:max(1, depth)]) if directories else "(root)"
 
 
+def _handler_label(route):
+    """处理函数名缺失时的可区分兜底：文件名:行号，而不是统一的 handler。"""
+    name = (route.get("handler_name") or "").strip()
+    if name:
+        return name
+    file_path = route.get("file_path") or ""
+    if file_path:
+        line = route.get("line")
+        return f"{Path(file_path).name}:{line}" if line else Path(file_path).name
+    return route.get("path") or "handler"
+
+
+SYMBOL_KINDS = ("class", "interface", "function", "method")
+SYMBOL_EDGE_KINDS = ("calls", "references", "extends", "instantiates", "decorates")
+SYMBOL_KIND_WEIGHT = {"class": 2.0, "interface": 1.8, "method": 1.2, "function": 1.0}
+
+
+def _symbol_degree(con):
+    degree = {}
+    placeholders = ",".join("?" * len(SYMBOL_EDGE_KINDS))
+    for row in con.execute(
+        f"SELECT source,target FROM edges WHERE kind IN ({placeholders})",
+        SYMBOL_EDGE_KINDS,
+    ):
+        degree[row["source"]] = degree.get(row["source"], 0) + 1
+        degree[row["target"]] = degree.get(row["target"], 0) + 1
+    return degree
+
+
+def _project_symbols(project, module_depth, limit, exclude=None):
+    """按模块轮询挑选重要符号，保证每个模块都有类/函数/方法代表。"""
+    exclude = exclude or set()
+    if limit <= 0:
+        return []
+    con = _connect(project["db"])
+    try:
+        degree = _symbol_degree(con)
+        placeholders = ",".join("?" * len(SYMBOL_KINDS))
+        rows = con.execute(
+            f"SELECT id, kind, name, file_path, start_line, end_line, language "
+            f"FROM nodes WHERE kind IN ({placeholders}) "
+            f"AND file_path IS NOT NULL AND file_path != ''",
+            SYMBOL_KINDS,
+        ).fetchall()
+    finally:
+        con.close()
+    buckets = {}
+    for row in rows:
+        item = dict(row)
+        if item["id"] in exclude:
+            continue
+        file_path = item.get("file_path") or ""
+        if inventory.is_noise_path(file_path):
+            continue
+        if inventory.is_noise_symbol(item.get("name"), file_path):
+            continue
+        weight = SYMBOL_KIND_WEIGHT.get(item.get("kind"), 1.0)
+        item["degree"] = degree.get(item["id"], 0)
+        item["score"] = item["degree"] * weight
+        buckets.setdefault(_module_key(file_path, module_depth), []).append(item)
+    for bucket in buckets.values():
+        bucket.sort(key=lambda entry: (-entry["score"], entry.get("name") or "",
+                                       entry.get("id") or ""))
+    chosen = []
+    while len(chosen) < limit:
+        progressed = False
+        for key in sorted(buckets):
+            bucket = buckets[key]
+            if not bucket:
+                continue
+            chosen.append(bucket.pop(0))
+            progressed = True
+            if len(chosen) >= limit:
+                break
+        if not progressed:
+            break
+    return chosen
+
+
 def build_project_flow(project, max_nodes=400, route_depth=1, include_callees=True, **kwargs):
     routes = list_routes(project["id"])
     limit = min(1200, max(1, int(max_nodes)))
     module_depth = min(8, max(1, int(kwargs.get("module_depth", 3))))
+    include_symbols = bool(kwargs.get("include_symbols", True))
     root_id = f"project:{project['id']}"
     nodes = [{"id": root_id, "kind": "project", "name": Path(project["root"]).name,
               "file_path": "", "group": True}]
     edges, route_nodes = [], []
     seen_nodes, seen_edges = {root_id}, set()
-    expanded_handlers = set()
     modules = {}
     for route in routes:
         key = _module_key(route.get("file_path"), module_depth)
         modules.setdefault(key, []).append(route)
+
+    # 一次性取回处理函数真实节点信息；侧库旧数据没有 handler_name 时也不会退化成 "handler"。
+    handler_ids = {route.get("handler_node_id") for route in routes if route.get("handler_node_id")}
+    handler_info = {}
+    if handler_ids:
+        con = _connect(project["db"])
+        try:
+            handler_info = _nodes_info(con, handler_ids)
+        finally:
+            con.close()
 
     def add_module(module_path):
         module_id = f"module:{project['id']}:{module_path}"
@@ -1684,6 +2570,8 @@ def build_project_flow(project, max_nodes=400, route_depth=1, include_callees=Tr
             edges.append({"id": edge_id, "source": parent_id, "target": module_id, "kind": "contains"})
         return module_id if module_id in seen_nodes else None
 
+    # 第一遍：只铺项目 → 模块 → 路由 → 处理函数，保证入口结构完整。
+    handlers, seen_handlers = [], set()
     for module_path, module_routes in sorted(modules.items()):
         module_id = add_module(module_path)
         if not module_id:
@@ -1691,10 +2579,11 @@ def build_project_flow(project, max_nodes=400, route_depth=1, include_callees=Tr
         for route in module_routes:
             if len(nodes) >= limit:
                 break
+            handler_id = route.get("handler_node_id")
             route_node = {
                 "id": route["id"], "kind": "route", "name": f'{route["method"]} {route["path"]}',
                 "file_path": route["file_path"], "start_line": route["line"],
-                "group": False, "route_id": route["id"],
+                "group": False, "route_id": route["id"], "handler_node_id": handler_id or "",
             }
             if route_node["id"] not in seen_nodes:
                 seen_nodes.add(route_node["id"])
@@ -1702,35 +2591,29 @@ def build_project_flow(project, max_nodes=400, route_depth=1, include_callees=Tr
                 route_nodes.append(route_node)
                 edges.append({"id": f"{module_id}->{route['id']}", "source": module_id,
                               "target": route["id"], "kind": "contains"})
-            handler_id = route.get("handler_node_id")
             if not handler_id:
                 continue
             if handler_id not in seen_nodes:
                 if len(nodes) >= limit:
                     break
+                info = handler_info.get(handler_id) or {}
                 seen_nodes.add(handler_id)
                 nodes.append({
-                    "id": handler_id, "kind": "function", "name": route.get("handler_name") or "handler",
-                    "file_path": route["file_path"], "start_line": route["line"], "side": "root",
+                    "id": handler_id,
+                    "kind": info.get("kind") or "function",
+                    "name": info.get("name") or route.get("handler_name") or _handler_label(route),
+                    "file_path": info.get("file_path") or route["file_path"],
+                    "start_line": info.get("start_line") or route["line"],
+                    "end_line": info.get("end_line"),
+                    "language": info.get("language"),
+                    "side": "root",
                 })
             edges.append({"id": f'{route["id"]}->{handler_id}', "source": route["id"],
                           "target": handler_id, "kind": "route_of"})
-            if include_callees and route_depth > 0 and handler_id not in expanded_handlers:
-                expanded_handlers.add(handler_id)
-                sub = graph.subgraph(
-                    project["db"], [handler_id], depth=min(3, route_depth),
-                    max_nodes=max(1, limit - len(nodes)),
-                )
-                for item in sub["nodes"]:
-                    if item["id"] not in seen_nodes and len(nodes) < limit:
-                        seen_nodes.add(item["id"])
-                        item["side"] = "callee"
-                        nodes.append(item)
-                for edge in sub["edges"]:
-                    key = (edge["source"], edge["target"], edge["kind"])
-                    if key not in seen_edges:
-                        seen_edges.add(key)
-                        edges.append(edge)
+            if handler_id not in seen_handlers:
+                seen_handlers.add(handler_id)
+                handlers.append(handler_id)
+
     if not routes:
         con = _connect(project["db"])
         try:
@@ -1744,6 +2627,87 @@ def build_project_flow(project, max_nodes=400, route_depth=1, include_callees=Tr
             if len(nodes) >= limit:
                 break
             add_module(module_path)
+
+    # 预留符号预算，避免调用链把方法/类挤出图。
+    symbol_reserve = max(60, limit // 4) if include_symbols else 0
+    callee_limit = max(0, limit - symbol_reserve)
+
+    # 第二遍：每个处理函数只向前（被调用方）展开，并均分预算，避免单个函数吃满整张图。
+    if include_callees and route_depth > 0 and handlers:
+        con = _connect(project["db"])
+        try:
+            pending = [handler_id for handler_id in handlers if handler_id in seen_nodes]
+            for index, handler_id in enumerate(pending):
+                if len(nodes) >= callee_limit:
+                    break
+                remaining = len(pending) - index
+                share = (callee_limit - len(nodes)) // max(1, remaining)
+                budget = min(60, max(1, share))
+                include = {handler_id}
+                layers = {handler_id: 0}
+                parents = {}
+                _bounded_bfs(
+                    con, [handler_id], "out", min(3, route_depth),
+                    max(2, min(budget, callee_limit - len(nodes))),
+                    include=include, layers=layers, parents=parents,
+                )
+                new_ids = include - seen_nodes
+                if not new_ids:
+                    continue
+                info = _nodes_info(con, new_ids)
+                for node_id, item in info.items():
+                    if len(nodes) >= callee_limit:
+                        break
+                    item["side"] = "callee"
+                    item["layer"] = layers.get(node_id, 0)
+                    seen_nodes.add(node_id)
+                    nodes.append(item)
+                present = {item["id"] for item in nodes}
+                for edge in _calls_edges(con, list(include)):
+                    if edge["source"] not in present or edge["target"] not in present:
+                        continue
+                    key = (edge["source"], edge["target"], edge["kind"])
+                    if key in seen_edges:
+                        continue
+                    seen_edges.add(key)
+                    edges.append({"id": edge.get("id"), "source": edge["source"],
+                                  "target": edge["target"], "kind": edge["kind"]})
+        finally:
+            con.close()
+
+    # 第三遍：把类 / 接口 / 函数 / 方法挂到「模块 → 文件」下，两种视图都有代码符号。
+    remaining = limit - len(nodes)
+    if include_symbols and remaining > 0:
+        for symbol in _project_symbols(project, module_depth, remaining, exclude=seen_nodes):
+            if len(nodes) >= limit:
+                break
+            file_path = symbol.get("file_path") or ""
+            module_id = add_module(_module_key(file_path, module_depth))
+            if not module_id:
+                break
+            file_id = f"file:{project['id']}:{file_path}"
+            if file_id not in seen_nodes:
+                if len(nodes) >= limit:
+                    break
+                seen_nodes.add(file_id)
+                nodes.append({"id": file_id, "kind": "file", "name": Path(file_path).name,
+                              "file_path": file_path, "group": True})
+                edges.append({"id": f"{module_id}->{file_id}", "source": module_id,
+                              "target": file_id, "kind": "contains"})
+            if symbol["id"] in seen_nodes:
+                continue
+            if len(nodes) >= limit:
+                break
+            seen_nodes.add(symbol["id"])
+            nodes.append({
+                "id": symbol["id"], "kind": symbol["kind"], "name": symbol["name"],
+                "file_path": file_path, "start_line": symbol.get("start_line"),
+                "end_line": symbol.get("end_line"), "language": symbol.get("language"),
+                "degree": symbol.get("degree", 0), "group": False,
+            })
+            edges.append({"id": f"{file_id}->{symbol['id']}", "source": file_id,
+                          "target": symbol["id"], "kind": "contains"})
+
     return {
         "nodes": nodes, "edges": edges, "routes": route_nodes,
         "truncated": (len(route_nodes) < len(routes)) or len(nodes) >= limit,
@@ -1753,7 +2717,170 @@ def build_project_flow(project, max_nodes=400, route_depth=1, include_callees=Tr
 
 
 def build_project_mindmap(project, max_nodes=400, route_depth=0, module_depth=3):
-    return build_project_flow(
-        project, max_nodes=max_nodes, route_depth=route_depth,
-        include_callees=False, module_depth=module_depth,
-    )
+    """项目思维导图：项目 → 模块 → 文件 → 符号的纯结构树。
+
+    与流程图不同，思维导图不展开调用边，只保留 contains 归属关系，
+    让用户看到代码组织结构，而不是执行走向。
+    """
+    limit = min(1200, max(1, int(max_nodes)))
+    pid = project["id"]
+    root_id = f"project:{pid}"
+    root_name = Path(project["root"]).name or pid
+    nodes = [{"id": root_id, "kind": "project", "name": root_name,
+              "file_path": "", "group": True, "is_root": True}]
+    edges, seen_nodes, seen_files = [], {root_id}, set()
+
+    con = _connect(project["db"])
+    try:
+        degree = _symbol_degree(con)
+        placeholders = ",".join("?" * len(SYMBOL_KINDS))
+        rows = con.execute(
+            f"SELECT id,kind,name,file_path,start_line,end_line,language "
+            f"FROM nodes WHERE kind IN ({placeholders}) "
+            f"AND COALESCE(file_path,'') <> ''",
+            SYMBOL_KINDS,
+        ).fetchall()
+    finally:
+        con.close()
+
+    files = {}
+    for row in rows:
+        item = dict(row)
+        file_path = str(item.get("file_path") or "").replace("\\", "/")
+        if not file_path or inventory.is_noise_path(file_path):
+            continue
+        if any(part.startswith(".") for part in file_path.split("/") if part):
+            continue
+        if inventory.is_noise_symbol(item.get("name"), file_path):
+            continue
+        item["degree"] = degree.get(item["id"], 0)
+        item["score"] = item["degree"] * SYMBOL_KIND_WEIGHT.get(item.get("kind"), 1.0)
+        files.setdefault(file_path, []).append(item)
+    for items in files.values():
+        items.sort(key=lambda item: (
+            -item["score"], item.get("name") or "", item.get("id") or ""
+        ))
+
+    def add_module(module_path):
+        module_id = f"module:{pid}:{module_path}"
+        if module_id in seen_nodes:
+            return module_id
+        if len(nodes) >= limit:
+            return None
+        parent_path = "/".join(module_path.split("/")[:-1])
+        parent_id = root_id if parent_path in {"", "(root)"} else add_module(parent_path)
+        if not parent_id or len(nodes) >= limit:
+            return None
+        seen_nodes.add(module_id)
+        nodes.append({
+            "id": module_id, "kind": "module", "name": module_path,
+            "file_path": module_path, "group": True,
+        })
+        edges.append({
+            "id": f"{parent_id}->{module_id}", "source": parent_id,
+            "target": module_id, "kind": "contains",
+        })
+        return module_id
+
+    file_items = []
+    # 给符号预留名额，避免文件很多时思维导图只剩目录和文件。
+    symbol_reserve = min(max(20, limit // 3), max(1, limit - 2))
+    for file_path, items in sorted(
+        files.items(), key=lambda entry: (-sum(item["score"] for item in entry[1]), entry[0])
+    ):
+        if len(nodes) >= limit - symbol_reserve:
+            break
+        module_path = _module_key(file_path, module_depth)
+        module_id = add_module(module_path)
+        if not module_id:
+            continue
+        file_id = f"file:{pid}:{file_path}"
+        if file_id in seen_files or len(nodes) >= limit - symbol_reserve:
+            continue
+        seen_files.add(file_id)
+        nodes.append({
+            "id": file_id, "kind": "file", "name": Path(file_path).name,
+            "file_path": file_path, "group": True,
+            "title": file_path,
+        })
+        edges.append({
+            "id": f"{module_id}->{file_id}", "source": module_id,
+            "target": file_id, "kind": "contains",
+        })
+        file_items.append((file_id, items))
+
+    # 轮询各文件，避免某个大文件占满全部符号名额。
+    offsets = {file_id: 0 for file_id, _ in file_items}
+    progressed = True
+    while progressed and len(nodes) < limit:
+        progressed = False
+        for file_id, items in file_items:
+            if len(nodes) >= limit:
+                break
+            index = offsets[file_id]
+            if index >= len(items):
+                continue
+            item = items[index]
+            offsets[file_id] = index + 1
+            symbol_id = str(item["id"])
+            if symbol_id in seen_nodes:
+                continue
+            seen_nodes.add(symbol_id)
+            nodes.append({
+                "id": symbol_id, "kind": item.get("kind") or "symbol",
+                "name": item.get("name") or symbol_id, "file_path": item.get("file_path"),
+                "start_line": item.get("start_line"), "end_line": item.get("end_line"),
+                "language": item.get("language"), "degree": item.get("degree", 0),
+                "group": False,
+            })
+            edges.append({
+                "id": f"{file_id}->{symbol_id}", "source": file_id,
+                "target": symbol_id, "kind": "contains",
+            })
+            progressed = True
+
+    # 在结构树之外补上符号之间的关系网；思维导图回答“这段代码处在什么关系网中”。
+    selected_ids = {
+        str(node["id"]) for node in nodes
+        if node.get("kind") in SYMBOL_KINDS
+    }
+    relation_edges = 0
+    if selected_ids:
+        con = _connect(project["db"])
+        try:
+            placeholders = ",".join("?" * len(SYMBOL_EDGE_KINDS))
+            rows = con.execute(
+                f"SELECT id,source,target,kind FROM edges "
+                f"WHERE kind IN ({placeholders})",
+                SYMBOL_EDGE_KINDS,
+            ).fetchall()
+        finally:
+            con.close()
+        seen_edges = {edge["id"] for edge in edges}
+        for row in rows:
+            if row["source"] not in selected_ids or row["target"] not in selected_ids:
+                continue
+            edge_id = row["id"] or f"{row['source']}->{row['target']}-{row['kind']}"
+            if edge_id in seen_edges:
+                continue
+            seen_edges.add(edge_id)
+            edges.append({
+                "id": edge_id, "source": row["source"],
+                "target": row["target"], "kind": row["kind"],
+            })
+            relation_edges += 1
+            if relation_edges >= 1200:
+                break
+
+    return {
+        "nodes": nodes, "edges": edges, "routes": [],
+        "truncated": len(nodes) >= limit,
+        "stats": {
+            "routes": 0, "files": len(file_items), "total_files": len(files),
+            "nodes": len(nodes), "edges": len(edges),
+            "relations": relation_edges,
+            "symbols": sum(1 for node in nodes if node["kind"] in SYMBOL_KINDS),
+            "modules": sum(1 for node in nodes if node["kind"] == "module"),
+        },
+        "route_depth": route_depth, "include_callees": False,
+    }
